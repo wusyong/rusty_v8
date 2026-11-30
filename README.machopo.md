@@ -122,6 +122,20 @@ Code changes are marked with `machopo:` comments.
   realm of the most recent script on the stack (HTML's incumbent realm),
   which a message's `source` and origin are (Blink's
   `IncumbentDOMWindow`). It changes the glue too.
+- **`SharedArrayBuffer` per context** (`src/isolate.rs`, `src/lib.rs`,
+  `src/binding.cc`, 2026-12-01): V8's
+  `Isolate::SetSharedArrayBufferConstructorEnabledCallback`
+  (`set_shared_array_buffer_constructor_enabled_callback`, with
+  `SharedArrayBufferConstructorEnabledCallback`) and
+  `Isolate::InstallConditionalFeatures`
+  (`install_conditional_features`). With V8's
+  `--enable-sharedarraybuffer-per-context`, which machopo's `bindings` sets
+  as Chrome's renderers do, a context gets the `SharedArrayBuffer`
+  constructor only when the embedder installs its conditional features
+  and the callback answers yes: machopo answers with the realm's
+  cross-origin isolated capability (Blink's `V8Initializer` and
+  `LocalWindowProxy::InstallConditionalFeatures`). It changes the glue
+  too.
 - **Callback info read inline** (`src/function.rs`, 2026-10-27): a
   function callback's isolate, receiver, argument count, arguments and
   return value slot are read from V8's `FunctionCallbackInfo` slots

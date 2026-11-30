@@ -209,6 +209,15 @@ pub type WasmAsyncResolvePromiseCallback = unsafe extern "C" fn(
 pub type AllowWasmCodeGenerationCallback =
   unsafe extern "C" fn(Local<Context>, Local<String>) -> bool;
 
+/// machopo: V8's `SharedArrayBufferConstructorEnabledCallback`: whether a
+/// context gets the `SharedArrayBuffer` constructor on its global, which
+/// V8 asks in `Isolate::install_conditional_features` when
+/// `--enable-sharedarraybuffer-per-context` is set (Blink answers with the
+/// realm's cross-origin isolated capability). With the flag and no
+/// callback, no context gets it.
+pub type SharedArrayBufferConstructorEnabledCallback =
+  unsafe extern "C" fn(Local<Context>) -> bool;
+
 /// HostInitializeImportMetaObjectCallback is called the first time import.meta
 /// is accessed for a module. Subsequent access will reuse the same value.
 ///
@@ -819,6 +828,16 @@ unsafe extern "C" {
   fn v8__Isolate__SetAllowWasmCodeGenerationCallback(
     isolate: *mut RealIsolate,
     callback: AllowWasmCodeGenerationCallback,
+  );
+  // machopo: `Isolate::set_shared_array_buffer_constructor_enabled_callback`
+  // and `Isolate::install_conditional_features`.
+  fn v8__Isolate__SetSharedArrayBufferConstructorEnabledCallback(
+    isolate: *mut RealIsolate,
+    callback: SharedArrayBufferConstructorEnabledCallback,
+  );
+  fn v8__Isolate__InstallConditionalFeatures(
+    isolate: *mut RealIsolate,
+    context: *const Context,
   );
   // machopo: unbound upstream.
   fn v8__Isolate__SetIsJSApiWrapperNativeErrorCallback(
@@ -1738,6 +1757,38 @@ impl Isolate {
         self.as_real_ptr(),
         callback,
       );
+    }
+  }
+
+  /// machopo: V8's `Isolate::SetSharedArrayBufferConstructorEnabledCallback`:
+  /// what says whether a context gets the `SharedArrayBuffer` constructor
+  /// (`SharedArrayBufferConstructorEnabledCallback`), with
+  /// `--enable-sharedarraybuffer-per-context`.
+  #[inline(always)]
+  pub fn set_shared_array_buffer_constructor_enabled_callback(
+    &mut self,
+    callback: SharedArrayBufferConstructorEnabledCallback,
+  ) {
+    unsafe {
+      v8__Isolate__SetSharedArrayBufferConstructorEnabledCallback(
+        self.as_real_ptr(),
+        callback,
+      );
+    }
+  }
+
+  /// machopo: V8's `Isolate::InstallConditionalFeatures`: the embedder has
+  /// decided what `context` may have (Blink calls it as a window's or a
+  /// worker's realm is made, before any of its script runs), and V8 adds
+  /// what depends on that: with `--enable-sharedarraybuffer-per-context`,
+  /// the `SharedArrayBuffer` constructor (`DONT_ENUM`, unless the global has
+  /// one already) if the callback answers yes. V8 opens a handle scope of
+  /// its own and enters `context`; nothing is added once the isolate is
+  /// terminating.
+  #[inline(always)]
+  pub fn install_conditional_features(&mut self, context: Local<Context>) {
+    unsafe {
+      v8__Isolate__InstallConditionalFeatures(self.as_real_ptr(), &*context);
     }
   }
 

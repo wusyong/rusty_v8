@@ -138,6 +138,9 @@ pub use isolate::OwnedIsolate;
 pub use isolate::PromiseHook;
 pub use isolate::PromiseHookType;
 pub use isolate::PromiseRejectCallback;
+// machopo: the callback type of
+// `Isolate::set_shared_array_buffer_constructor_enabled_callback`.
+pub use isolate::SharedArrayBufferConstructorEnabledCallback;
 // machopo: a refused access check's report.
 pub use isolate::AccessType;
 pub use isolate::FailedAccessCheckCallback;
