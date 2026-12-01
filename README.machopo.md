@@ -136,6 +136,17 @@ Code changes are marked with `machopo:` comments.
   cross-origin isolated capability (Blink's `V8Initializer` and
   `LocalWindowProxy::InstallConditionalFeatures`). It changes the glue
   too.
+- **Remote contexts** (`src/context.rs`, `src/template.rs`,
+  `src/binding.cc`, 2026-12-01): V8's `Context::NewRemoteContext`
+  (`Context::new_remote`) and `FunctionTemplate::NewRemoteInstance`
+  (`new_remote_instance`), for machopo's window and `Location` of a frame
+  in another process (Blink's `RemoteWindowProxy`): a global proxy, or an
+  instance, backed by no context, whose every access goes to its
+  template's access check handlers. A context's global proxy handed to
+  `new_remote` is detached and stays the same object, and a context can
+  be made with it again (`ContextOptions::global_object`), so a window
+  proxy keeps its identity as its frame moves to another process and
+  back. It changes the glue too.
 - **Callback info read inline** (`src/function.rs`, 2026-10-27): a
   function callback's isolate, receiver, argument count, arguments and
   return value slot are read from V8's `FunctionCallbackInfo` slots

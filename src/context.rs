@@ -34,6 +34,12 @@ unsafe extern "C" {
   ) -> *const Context;
   // machopo: `Context::detach_global`.
   fn v8__Context__DetachGlobal(this: *const Context);
+  // machopo: `Context::new_remote`.
+  fn v8__Context__NewRemoteContext(
+    isolate: *mut RealIsolate,
+    templ: *const ObjectTemplate,
+    global_object: *const Value,
+  ) -> *const Object;
   fn v8__Context__GetExtrasBindingObject(this: *const Context)
   -> *const Object;
   fn v8__Context__GetNumberOfEmbedderDataFields(this: *const Context) -> u32;
@@ -190,6 +196,31 @@ impl Context {
       let context = v8__Isolate__GetCurrentContext(isolate.as_real_ptr());
       debug_assert!(!context.is_null());
       Local::from_raw_unchecked(context)
+    }
+  }
+
+  /// machopo: A global proxy backed by no context (V8's
+  /// `Context::NewRemoteContext`): every access to it goes to the access
+  /// check handlers of `global_template`, which must have them
+  /// (`ObjectTemplate::set_access_check_callback_and_handler`).
+  /// `global_object`, the global proxy of a context, is detached from that
+  /// context and is the object returned; a context can later be made with
+  /// the returned object (`ContextOptions::global_object`). Either way the
+  /// proxy's identity is kept (a browser's window proxy as its frame moves
+  /// to another process and back). None if V8 threw.
+  pub fn new_remote<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    global_template: Local<ObjectTemplate>,
+    global_object: Option<Local<Value>>,
+  ) -> Option<Local<'s, Object>> {
+    unsafe {
+      scope.cast_local(|sd| {
+        v8__Context__NewRemoteContext(
+          sd.get_isolate_ptr(),
+          &*global_template,
+          global_object.map_or_else(null, |o| &*o as *const _),
+        )
+      })
     }
   }
 

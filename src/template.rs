@@ -82,6 +82,10 @@ unsafe extern "C" {
     this: *const FunctionTemplate,
     context: *const Context,
   ) -> *const Function;
+  // machopo: `FunctionTemplate::new_remote_instance`.
+  fn v8__FunctionTemplate__NewRemoteInstance(
+    this: *const FunctionTemplate,
+  ) -> *const Object;
   fn v8__FunctionTemplate__PrototypeTemplate(
     this: *const FunctionTemplate,
   ) -> *const ObjectTemplate;
@@ -878,6 +882,19 @@ impl FunctionTemplate {
     callback: FunctionCallback,
   ) -> Local<'s, FunctionTemplate> {
     Self::builder_raw(callback).build(scope)
+  }
+
+  /// machopo: An instance of this template backed by no object of a
+  /// context (V8's `FunctionTemplate::NewRemoteInstance`): every access to
+  /// it goes to the access check handlers of its instance template, which
+  /// must have them. None if V8 threw.
+  pub fn new_remote_instance<'s>(
+    &self,
+    scope: &PinScope<'s, '_, ()>,
+  ) -> Option<Local<'s, Object>> {
+    unsafe {
+      scope.cast_local(|_| v8__FunctionTemplate__NewRemoteInstance(self))
+    }
   }
 
   /// Returns the unique function instance in the current execution context.

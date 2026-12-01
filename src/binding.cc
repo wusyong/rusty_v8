@@ -2299,6 +2299,20 @@ const v8::Context* v8__Context__New(v8::Isolate* isolate,
       microtask_queue));
 }
 
+// machopo: `Context::new_remote`.
+const v8::Object* v8__Context__NewRemoteContext(
+    v8::Isolate* isolate, const v8::ObjectTemplate& templ,
+    const v8::Value* global_object) {
+  return maybe_local_to_ptr(v8::Context::NewRemoteContext(
+      isolate, ptr_to_local(&templ), ptr_to_maybe_local(global_object)));
+}
+
+// machopo: `FunctionTemplate::new_remote_instance`.
+const v8::Object* v8__FunctionTemplate__NewRemoteInstance(
+    const v8::FunctionTemplate& self) {
+  return maybe_local_to_ptr(ptr_to_local(&self)->NewRemoteInstance());
+}
+
 bool v8__Context__EQ(const v8::Context& self, const v8::Context& other) {
   return ptr_to_local(&self) == ptr_to_local(&other);
 }
