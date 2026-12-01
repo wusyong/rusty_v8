@@ -207,7 +207,11 @@ impl Context {
   /// context and is the object returned; a context can later be made with
   /// the returned object (`ContextOptions::global_object`). Either way the
   /// proxy's identity is kept (a browser's window proxy as its frame moves
-  /// to another process and back). None if V8 threw.
+  /// to another process and back). The object returned wraps nothing: V8
+  /// reinitializes a global proxy given to `Context::new`, but one given
+  /// here keeps what it wrapped, which the glue clears (as Blink's
+  /// `V8DOMWrapper::ClearNativeInfo` does, `Object::Wrap` with null), so
+  /// that the embedder wraps its new window either way. None if V8 threw.
   pub fn new_remote<'s>(
     scope: &PinScope<'s, '_, ()>,
     global_template: Local<ObjectTemplate>,

@@ -146,7 +146,11 @@ Code changes are marked with `machopo:` comments.
   `new_remote` is detached and stays the same object, and a context can
   be made with it again (`ContextOptions::global_object`), so a window
   proxy keeps its identity as its frame moves to another process and
-  back. It changes the glue too.
+  back. The glue clears what a global proxy handed to `new_remote`
+  wrapped (`v8::Object::Wrap` with null, Blink's
+  `V8DOMWrapper::ClearNativeInfo`): V8 reinitializes a proxy given to
+  `Context::New` but not one given to `NewRemoteContext`, and machopo's
+  `bindings` wraps only what wraps nothing. It changes the glue too.
 - **Callback info read inline** (`src/function.rs`, 2026-10-27): a
   function callback's isolate, receiver, argument count, arguments and
   return value slot are read from V8's `FunctionCallbackInfo` slots
