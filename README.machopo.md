@@ -636,10 +636,17 @@ Code changes are marked with `machopo:` comments.
   2026-10-04). 0.72.1, which machopo's own lockfile had when V8 was first
   built on Windows, names it `v8_Object_Wrappable`, as 0.72.0 already does
   on the other platforms.
-- `.gitignore`: `/gen/*.rs`. The build script copies the generated
-  binding into `gen/` (from `RUSTY_V8_ARCHIVE`'s directory, or a download
-  from `RUSTY_V8_MIRROR`); upstream only tracks `gen/.gitkeep`, so it
-  showed up as untracked.
+- `.gitignore`: `/gen/*.rs` and `/gen/*.sum`. The build script copies the
+  generated binding into `gen/` (from `RUSTY_V8_ARCHIVE`'s directory, or a
+  download from `RUSTY_V8_MIRROR`), and writes beside it a `.sum` that
+  records where it came from and its checksums; upstream only tracks
+  `gen/.gitkeep`, so the bindings showed up as untracked. Three `.sum`
+  files of one machine's builds (Linux x86_64, naming upstream's release)
+  were committed with the branch by mistake: every build that took its
+  binding from somewhere else rewrote or removed them, which left the
+  checkout modified, and a checkout that is to match its pin exactly (a CI
+  machine's) failed on it. They are untracked now and ignored like the
+  bindings they describe.
 
 Otherwise `machopo` is upstream's `v152.2.0` plus this file, with the `v8`
 submodule at machopo's V8 fork.
