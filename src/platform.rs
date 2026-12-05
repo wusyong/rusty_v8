@@ -140,6 +140,36 @@ impl Drop for IdleTask {
   }
 }
 
+/// How soon a foreground task is to run (`v8::TaskPriority`): the priority of
+/// the task runner V8 posted it to.
+// machopo: upstream's `PlatformImpl` is not told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TaskPriority {
+  /// Not critical for performance: to run when nothing of a higher priority
+  /// is waiting.
+  BestEffort = 0,
+  /// Long-running work that improves performance and memory use once done
+  /// (a garbage collection ahead of need, an incremental marking step).
+  UserVisible = 1,
+  /// What blocks the thread's work and is to finish as soon as possible:
+  /// the priority of a runner asked for with none.
+  UserBlocking = 2,
+}
+
+impl TaskPriority {
+  /// `v8::TaskPriority`'s value as the platform passes it; one this enum
+  /// does not know (a priority V8 adds later) is the most urgent, which
+  /// delays nothing.
+  fn from_raw(raw: u8) -> Self {
+    match raw {
+      0 => Self::BestEffort,
+      1 => Self::UserVisible,
+      _ => Self::UserBlocking,
+    }
+  }
+}
+
 /// Trait for customizing platform behavior, following the same pattern as
 /// [`V8InspectorClientImpl`](crate::inspector::V8InspectorClientImpl).
 ///
@@ -227,6 +257,33 @@ pub trait PlatformImpl: Send + Sync {
   fn post_idle_task(&self, isolate_ptr: *mut std::ffi::c_void, task: IdleTask) {
     task.run(0.0);
   }
+
+  /// machopo: called for every foreground task, with the priority of the
+  /// task runner V8 posted it to (`Platform::GetForegroundTaskRunner`'s),
+  /// whether it may run in a nested loop, and its delay in seconds if it was
+  /// posted with one. The four `post_*task` methods above are called from
+  /// here alone: an implementation that overrides this one schedules by
+  /// priority and they are not called; one that does not gets each task
+  /// through them as upstream's does, the priority dropped.
+  ///
+  /// May be called from ANY thread.
+  fn post_prioritized_task(
+    &self,
+    isolate_ptr: *mut std::ffi::c_void,
+    task: Task,
+    priority: TaskPriority,
+    nestable: bool,
+    delay_in_seconds: Option<f64>,
+  ) {
+    match (nestable, delay_in_seconds) {
+      (true, None) => self.post_task(isolate_ptr, task),
+      (false, None) => self.post_non_nestable_task(isolate_ptr, task),
+      (true, Some(delay)) => self.post_delayed_task(isolate_ptr, task, delay),
+      (false, Some(delay)) => {
+        self.post_non_nestable_delayed_task(isolate_ptr, task, delay);
+      }
+    }
+  }
 }
 
 // FFI callbacks called from C++ CustomPlatform/CustomTaskRunner.
@@ -283,6 +340,27 @@ unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__PostIdleTask(
 ) {
   let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
   imp.post_idle_task(isolate, IdleTask(task));
+}
+
+// machopo: the one the task runners call (`post_prioritized_task`).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+  context: *mut std::ffi::c_void,
+  isolate: *mut std::ffi::c_void,
+  task: *mut std::ffi::c_void,
+  priority: u8,
+  nestable: bool,
+  delayed: bool,
+  delay_in_seconds: f64,
+) {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.post_prioritized_task(
+    isolate,
+    Task(task),
+    TaskPriority::from_raw(priority),
+    nestable,
+    delayed.then_some(delay_in_seconds),
+  );
 }
 
 #[unsafe(no_mangle)]
@@ -554,5 +632,93 @@ impl Shared for Platform {
 impl Drop for Platform {
   fn drop(&mut self) {
     unsafe { v8__Platform__DELETE(self) };
+  }
+}
+
+// machopo: `PlatformImpl::post_prioritized_task`'s default.
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::Mutex;
+
+  /// Which of upstream's four methods got each task, with its delay.
+  #[derive(Default)]
+  struct Posted(Mutex<Vec<(&'static str, Option<f64>)>>);
+
+  impl Posted {
+    /// The task is no task of V8's (a null pointer): never run or dropped.
+    fn post(&self, method: &'static str, task: Task, delay: Option<f64>) {
+      std::mem::forget(task);
+      self.0.lock().unwrap().push((method, delay));
+    }
+  }
+
+  impl PlatformImpl for Posted {
+    fn post_task(&self, _: *mut std::ffi::c_void, task: Task) {
+      self.post("post_task", task, None);
+    }
+
+    fn post_non_nestable_task(&self, _: *mut std::ffi::c_void, task: Task) {
+      self.post("post_non_nestable_task", task, None);
+    }
+
+    fn post_delayed_task(
+      &self,
+      _: *mut std::ffi::c_void,
+      task: Task,
+      delay: f64,
+    ) {
+      self.post("post_delayed_task", task, Some(delay));
+    }
+
+    fn post_non_nestable_delayed_task(
+      &self,
+      _: *mut std::ffi::c_void,
+      task: Task,
+      delay: f64,
+    ) {
+      self.post("post_non_nestable_delayed_task", task, Some(delay));
+    }
+  }
+
+  /// An implementation that does not override it gets each task through
+  /// the method upstream's platform would have called, whatever its
+  /// priority.
+  #[test]
+  fn the_default_hands_each_task_to_its_post_method() {
+    let posted = Posted::default();
+    for (priority, nestable, delay) in [
+      (TaskPriority::UserBlocking, true, None),
+      (TaskPriority::UserVisible, false, None),
+      (TaskPriority::BestEffort, true, Some(1.5)),
+      (TaskPriority::UserVisible, false, Some(2.5)),
+    ] {
+      posted.post_prioritized_task(
+        std::ptr::null_mut(),
+        Task(std::ptr::null_mut()),
+        priority,
+        nestable,
+        delay,
+      );
+    }
+    assert_eq!(
+      *posted.0.lock().unwrap(),
+      [
+        ("post_task", None),
+        ("post_non_nestable_task", None),
+        ("post_delayed_task", Some(1.5)),
+        ("post_non_nestable_delayed_task", Some(2.5)),
+      ]
+    );
+  }
+
+  /// `v8::TaskPriority`'s values as the platform passes them; one this
+  /// version does not know delays nothing.
+  #[test]
+  fn a_priority_is_read_from_its_value() {
+    assert_eq!(TaskPriority::from_raw(0), TaskPriority::BestEffort);
+    assert_eq!(TaskPriority::from_raw(1), TaskPriority::UserVisible);
+    assert_eq!(TaskPriority::from_raw(2), TaskPriority::UserBlocking);
+    assert_eq!(TaskPriority::from_raw(3), TaskPriority::UserBlocking);
   }
 }

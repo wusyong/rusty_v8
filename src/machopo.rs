@@ -91,7 +91,10 @@ unsafe extern "C" {
   fn v8__machopo__EmbedderMarking__DELETE(marking: *mut c_void);
   fn v8__machopo__FinishMarking(isolate: *mut RealIsolate);
   fn v8__machopo__SetEmbedderMarking(heap: *const Heap, marking: *mut c_void);
-  fn v8__machopo__ReportEmbedderUsedSize(isolate: *mut RealIsolate, used: usize);
+  fn v8__machopo__ReportEmbedderUsedSize(
+    isolate: *mut RealIsolate,
+    used: usize,
+  );
   fn v8__machopo__Wrap(
     isolate: *mut RealIsolate,
     wrapper: *const Object,
@@ -291,7 +294,8 @@ pub unsafe fn set_embedder_marking<M: EmbedderMarking>(
   // glue's object is detached and deleted; the glue copies `fns`; the
   // isolate's own `CppHeap`, on its thread.
   let glue = unsafe {
-    let glue = v8__machopo__EmbedderMarking__NEW(marking.cast(), &raw const fns);
+    let glue =
+      v8__machopo__EmbedderMarking__NEW(marking.cast(), &raw const fns);
     v8__machopo__SetEmbedderMarking(heap, glue);
     glue
   };
@@ -707,7 +711,9 @@ const THIN_STRING: u16 = 0x05;
 /// type is below `Internals::kFirstNonstringType`), with no call into V8.
 /// Debug builds check it against V8's own call.
 #[inline(always)]
-pub fn as_string<'s>(value: Local<'s, Value>) -> Option<Local<'s, crate::String>> {
+pub fn as_string<'s>(
+  value: Local<'s, Value>,
+) -> Option<Local<'s, crate::String>> {
   // SAFETY: as `unwrap_inline`'s: a handle's location holds its value's
   // tagged address (a small integer's low bit is clear), whose map
   // (compressed, in its cage) holds its instance type.
@@ -715,7 +721,8 @@ pub fn as_string<'s>(value: Local<'s, Value>) -> Option<Local<'s, crate::String>
     let object = *(&*value as *const Value).cast::<usize>();
     object & HEAP_OBJECT_TAG != 0 && {
       let cage = object & !(CAGE_ALIGNMENT - 1);
-      let map = cage + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
+      let map =
+        cage + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
       let instance_type = ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET)
         as *const u16)
         .read();
@@ -747,9 +754,8 @@ pub fn internalized_hash(string: Local<'_, crate::String>) -> Option<u32> {
     let object = *(&*string as *const crate::String).cast::<usize>();
     let cage = object & !(CAGE_ALIGNMENT - 1);
     let map = cage + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
-    let instance_type = ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET)
-      as *const u16)
-      .read();
+    let instance_type =
+      ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET) as *const u16).read();
     if instance_type & NOT_INTERNALIZED != 0 {
       return None;
     }
@@ -780,8 +786,9 @@ pub fn as_smi(value: Local<'_, Value>) -> Option<i32> {
     (tagged & HEAP_OBJECT_TAG == 0).then(|| (tagged as u32 as i32) >> 1)
   };
   debug_assert_eq!(smi, {
-    let int32: Option<Local<'_, crate::Int32>> =
-      value.is_int32().then(|| unsafe { Local::cast_unchecked(value) });
+    let int32: Option<Local<'_, crate::Int32>> = value
+      .is_int32()
+      .then(|| unsafe { Local::cast_unchecked(value) });
     // An int32 that is no Smi is a heap number.
     int32.map(|int32| int32.value()).filter(|_| smi.is_some())
   });
@@ -798,8 +805,9 @@ pub fn clone_object<'s>(
   // SAFETY: the isolate, on its thread, and a handle of it; the copy is a
   // handle V8 makes in `scope`'s handle scope.
   unsafe {
-    scope
-      .cast_local(|sd| v8__machopo__Object__Clone(sd.get_isolate_ptr(), &*object))
+    scope.cast_local(|sd| {
+      v8__machopo__Object__Clone(sd.get_isolate_ptr(), &*object)
+    })
   }
   .expect("V8 copies an object")
 }
@@ -868,7 +876,11 @@ impl TracedSlot<Object> {
   /// As [`TracedSlot::set`]: on the heap's thread, `isolate` that heap's (it
   /// takes the isolate, not a scope: no handle is made); the slot in its
   /// final place, never moved again.
-  pub unsafe fn set_droppable(&self, isolate: &Isolate, value: Local<'_, Object>) {
+  pub unsafe fn set_droppable(
+    &self,
+    isolate: &Isolate,
+    value: Local<'_, Object>,
+  ) {
     // SAFETY: as the caller promises; `value` a handle of `isolate`.
     unsafe {
       v8__machopo__TracedReference__SetDroppable(
@@ -1066,7 +1078,9 @@ impl JobDelegate {
   /// runs something more urgent.
   pub fn should_yield(&self) -> bool {
     // SAFETY: V8's delegate, during the run.
-    unsafe { v8__machopo__JobDelegate__ShouldYield(ptr::from_ref(self).cast_mut()) }
+    unsafe {
+      v8__machopo__JobDelegate__ShouldYield(ptr::from_ref(self).cast_mut())
+    }
   }
 
   /// `max_concurrency` grew: more workers may help.
@@ -1095,7 +1109,9 @@ impl JobHandle {
   /// `max_concurrency` grew: more workers may help.
   pub fn notify_concurrency_increase(&self) {
     // SAFETY: a handle not cancelled yet: only its owner cancels it.
-    unsafe { v8__machopo__JobHandle__NotifyConcurrencyIncrease(self.0.as_ptr()) };
+    unsafe {
+      v8__machopo__JobHandle__NotifyConcurrencyIncrease(self.0.as_ptr())
+    };
   }
 
   /// Stops the job: its runs see `should_yield`, no new one starts, and
@@ -1168,7 +1184,12 @@ pub unsafe fn post_job(
   // SAFETY: the platform outlives the job, as the caller promises; `data`
   // is owned by the task from here on; the glue copies `fns`.
   let handle = unsafe {
-    v8__machopo__Platform__PostJob(platform, user_blocking, data, &raw const fns)
+    v8__machopo__Platform__PostJob(
+      platform,
+      user_blocking,
+      data,
+      &raw const fns,
+    )
   };
   JobHandle(NonNull::new(handle).expect("V8 posts the job"))
 }

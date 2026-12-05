@@ -575,9 +575,8 @@ impl<'s> PinnedRef<'s, HandleScope<'_>> {
   /// realm of the most recent script (or callback) on the stack, HTML's
   /// incumbent realm.
   pub fn get_incumbent_context(&self) -> Local<'_, Context> {
-    let context_ptr = unsafe {
-      raw::v8__Isolate__GetIncumbentContext(self.0.isolate.as_ptr())
-    };
+    let context_ptr =
+      unsafe { raw::v8__Isolate__GetIncumbentContext(self.0.isolate.as_ptr()) };
     unsafe { Local::from_raw_unchecked(context_ptr) }
   }
 

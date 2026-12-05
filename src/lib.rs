@@ -160,6 +160,7 @@ pub use platform::IdleTask;
 pub use platform::Platform;
 pub use platform::PlatformImpl;
 pub use platform::Task;
+pub use platform::TaskPriority;
 pub use platform::new_custom_platform;
 pub use platform::new_default_platform;
 pub use platform::new_single_threaded_default_platform;

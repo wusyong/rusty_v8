@@ -625,6 +625,24 @@ Code changes are marked with `machopo:` comments.
   apart). C++: the prebuilt library changes. The fork's test
   `inspector_session_state_round_trip`; machopo's `dom_js` tests of a
   session going on in another engine.
+- **`PlatformImpl::post_prioritized_task`, `TaskPriority`**
+  (`src/platform.rs`, `src/binding.cc`, 2026-12-05): the custom platform
+  tells the embedder the priority of the task runner V8 posted a foreground
+  task to (`v8::TaskPriority`). Upstream's platform makes a runner for each
+  `(isolate, priority)` V8 asks for but passes the embedder the task
+  alone, so what V8 posts to run when its thread has time (`kUserVisible`:
+  the scavenge ahead of the young generation filling up, an incremental
+  marking step, the memory reducer) ran in its turn with the thread's own
+  tasks; Blink's scheduler runs those after its other work, and machopo's
+  does now. The runner keeps its priority and calls one new callback for
+  its four kinds of post (the priority, whether the task may run nested,
+  its delay); the trait's new method has a default that hands the task to
+  upstream's four `post_*task` methods, which are unchanged, as is an
+  embedder that overrides them alone. C++: the prebuilt library changes.
+  The fork's test `test_custom_platform_priority` (the scavenge's task
+  comes with `UserVisible`, `Atomics.waitAsync`'s with `UserBlocking`, and
+  the four are not called past an override); `test_custom_platform` shows
+  the default. machopo's `bindings` tests `platform_tasks`.
 - **`.github/workflows/machopo-release.yml`**: builds and publishes machopo's
   prebuilt V8 (see "Releases").
 - **`Cargo.lock`: bindgen 0.72.1 and clang-sys 1.9.1** (upstream locks
