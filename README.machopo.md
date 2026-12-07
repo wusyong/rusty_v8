@@ -643,6 +643,22 @@ Code changes are marked with `machopo:` comments.
   comes with `UserVisible`, `Atomics.waitAsync`'s with `UserBlocking`, and
   the four are not called past an override); `test_custom_platform` shows
   the default. machopo's `bindings` tests `platform_tasks`.
+- **Resizable `ArrayBuffer` queries, allocation, and `size_t` `copy_contents`**
+  (`src/array_buffer.rs`, `src/shared_array_buffer.rs`,
+  `src/array_buffer_view.rs`, `src/binding.cc`, 2026-12-07): V8's public
+  `ArrayBuffer::IsResizableByUserJavaScript` (`is_resizable_by_user_javascript`,
+  which reads the `JSArrayBuffer` bitfield and stays `true` after detach,
+  unlike `BackingStore::IsResizableByUserJavaScript` once V8 drops the
+  backing store), `ArrayBuffer::MaxByteLength`, `SharedArrayBuffer::MaxByteLength`,
+  `BackingStore::MaxByteLength` (`max_byte_length`), and
+  `ArrayBuffer::NewResizableBackingStore` (`new_resizable_backing_store`, for
+  reconstructing transferred resizable `ArrayBuffer`s across processes); also
+  widens `v8__ArrayBufferView__CopyContents`'s `byte_length` parameter from
+  `int` to `size_t` to match V8's header and drop the `try_into().unwrap()`
+  panic above `i32::MAX`. Note that in V8 152 `NewResizableBackingStore` passes
+  a null `Isolate*` to `BackingStore::TryAllocateAndPartiallyCommitMemory`, so
+  allocation failure aborts (and hits a null dereference in `gc_retry`);
+  callers enforce bounds before calling it. C++: the prebuilt library changes.
 - **`.github/workflows/machopo-release.yml`**: builds and publishes machopo's
   prebuilt V8 (see "Releases").
 - **`Cargo.lock`: bindgen 0.72.1 and clang-sys 1.9.1** (upstream locks

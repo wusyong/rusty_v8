@@ -43,6 +43,11 @@ unsafe extern "C" {
   fn v8__ArrayBuffer__IsDetachable(this: *const ArrayBuffer) -> bool;
   fn v8__ArrayBuffer__WasDetached(this: *const ArrayBuffer) -> bool;
   fn v8__ArrayBuffer__ByteLength(this: *const ArrayBuffer) -> usize;
+  // machopo: resizable `ArrayBuffer` queries and backing store allocation.
+  fn v8__ArrayBuffer__MaxByteLength(this: *const ArrayBuffer) -> usize;
+  fn v8__ArrayBuffer__IsResizableByUserJavaScript(
+    this: *const ArrayBuffer,
+  ) -> bool;
   fn v8__ArrayBuffer__GetBackingStore(
     this: *const ArrayBuffer,
   ) -> SharedRef<BackingStore>;
@@ -56,8 +61,15 @@ unsafe extern "C" {
     deleter: BackingStoreDeleterCallback,
     deleter_data: *mut c_void,
   ) -> *mut BackingStore;
+  // machopo: `v8::ArrayBuffer::NewResizableBackingStore`.
+  fn v8__ArrayBuffer__NewResizableBackingStore(
+    byte_length: usize,
+    max_byte_length: usize,
+  ) -> *mut BackingStore;
   fn v8__BackingStore__Data(this: *const BackingStore) -> *mut c_void;
   fn v8__BackingStore__ByteLength(this: *const BackingStore) -> usize;
+  // machopo: `v8::BackingStore::MaxByteLength`.
+  fn v8__BackingStore__MaxByteLength(this: *const BackingStore) -> usize;
   fn v8__BackingStore__IsShared(this: *const BackingStore) -> bool;
   fn v8__BackingStore__IsResizableByUserJavaScript(
     this: *const BackingStore,
@@ -380,6 +392,13 @@ impl BackingStore {
     unsafe { v8__BackingStore__ByteLength(self) }
   }
 
+  // machopo: V8's `BackingStore::MaxByteLength`.
+  /// The maximum length (in bytes) that this backing store may grow to.
+  #[inline(always)]
+  pub fn max_byte_length(&self) -> usize {
+    unsafe { v8__BackingStore__MaxByteLength(self) }
+  }
+
   /// Indicates whether the backing store was created for an ArrayBuffer or
   /// a SharedArrayBuffer.
   #[inline(always)]
@@ -488,6 +507,21 @@ impl ArrayBuffer {
     unsafe { v8__ArrayBuffer__ByteLength(self) }
   }
 
+  // machopo: V8's `ArrayBuffer::MaxByteLength`.
+  /// Maximum length in bytes.
+  #[inline(always)]
+  pub fn max_byte_length(&self) -> usize {
+    unsafe { v8__ArrayBuffer__MaxByteLength(self) }
+  }
+
+  // machopo: V8's `ArrayBuffer::IsResizableByUserJavaScript` (reads the
+  // `JSArrayBuffer` bitfield, so it stays `true` after detach).
+  /// Returns true if this ArrayBuffer may be resized by user JavaScript code.
+  #[inline(always)]
+  pub fn is_resizable_by_user_javascript(&self) -> bool {
+    unsafe { v8__ArrayBuffer__IsResizableByUserJavaScript(self) }
+  }
+
   /// Returns true if this ArrayBuffer may be detached.
   #[inline(always)]
   pub fn is_detachable(&self) -> bool {
@@ -560,6 +594,25 @@ impl ArrayBuffer {
       UniqueRef::from_raw(v8__ArrayBuffer__NewBackingStore__with_byte_length(
         (*scope).as_real_ptr(),
         byte_length,
+      ))
+    }
+  }
+
+  // machopo: V8's `ArrayBuffer::NewResizableBackingStore`.
+  /// Returns a new resizable standalone BackingStore reserving up to
+  /// `max_byte_length` bytes with `byte_length` bytes initially committed.
+  ///
+  /// `byte_length` must be `<= max_byte_length` (V8 aborts otherwise), and
+  /// allocation failure crashes with an out-of-memory error.
+  #[inline(always)]
+  pub fn new_resizable_backing_store(
+    byte_length: usize,
+    max_byte_length: usize,
+  ) -> UniqueRef<BackingStore> {
+    unsafe {
+      UniqueRef::from_raw(v8__ArrayBuffer__NewResizableBackingStore(
+        byte_length,
+        max_byte_length,
       ))
     }
   }
