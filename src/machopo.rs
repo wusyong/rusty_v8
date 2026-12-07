@@ -59,6 +59,7 @@ pub const LAST_TAG: u16 = 0x4fff;
 /// copied as it is made).
 #[repr(C)]
 struct MarkingFns {
+  initialize: unsafe extern "C" fn(*mut c_void),
   start: unsafe extern "C" fn(*mut c_void),
   advance: unsafe extern "C" fn(*mut c_void, f64, bool) -> bool,
   is_done: unsafe extern "C" fn(*mut c_void) -> bool,
@@ -202,14 +203,22 @@ fn from_cxx<R>(f: impl FnOnce() -> R) -> R {
 // --- Marking -----------------------------------------------------------------
 
 /// The embedder heap's side of V8's major GCs (`v8::machopo::EmbedderMarking`).
-/// V8 calls `start`, `advance`, `is_done` and `end` on the isolate's
-/// thread; the locals' functions on its marking threads, each local on one
-/// thread at a time (the marking state holding it).
+/// V8 calls `initialize`, `start`, `advance`, `is_done` and `end` on the
+/// isolate's thread; the locals' functions on its marking threads, each local
+/// on one thread at a time (the marking state holding it).
 pub trait EmbedderMarking: Sync + 'static {
   /// A marking thread's list of the objects it hands over.
   type Local: Send + 'static;
 
-  /// A major GC's marking starts.
+  /// A major GC's marking initializes (`CppHeap::InitializeMarking`): V8 may
+  /// call `new_local` and hand over objects from this point on, but V8's
+  /// marking worklists, barriers and traced handles are not ready yet, so no
+  /// background thread may construct a `TracedMarker` until `start`.
+  fn initialize(&self);
+
+  /// A major GC's marking starts (`CppHeap::StartMarking`): V8's marking
+  /// worklists, barriers and traced handles are initialized and concurrent
+  /// embedder marking may begin.
   fn start(&self);
 
   /// Marks for up to `max_duration_ms`, what V8's step leaves after
@@ -274,6 +283,7 @@ pub unsafe fn set_embedder_marking<M: EmbedderMarking>(
   );
   let marking = Box::into_raw(marking);
   let fns = MarkingFns {
+    initialize: initialize::<M>,
     start: start::<M>,
     advance: advance::<M>,
     is_done: is_done::<M>,
@@ -330,6 +340,11 @@ impl Drop for EmbedderMarkingRegistration {
 unsafe fn marking<'a, M>(data: *mut c_void) -> &'a M {
   // SAFETY: as the caller promises.
   unsafe { &*data.cast::<M>() }
+}
+
+unsafe extern "C" fn initialize<M: EmbedderMarking>(data: *mut c_void) {
+  // SAFETY: V8 calls with the registration's data.
+  from_cxx(|| unsafe { marking::<M>(data) }.initialize());
 }
 
 unsafe extern "C" fn start<M: EmbedderMarking>(data: *mut c_void) {

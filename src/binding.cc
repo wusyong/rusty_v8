@@ -5343,6 +5343,7 @@ namespace {
 class RustEmbedderMarking final : public v8::machopo::EmbedderMarking {
  public:
   struct Fns {
+    void (*initialize)(void* data);
     void (*start)(void* data);
     bool (*advance)(void* data, double max_duration_ms, bool in_atomic_pause);
     bool (*is_done)(void* data);
@@ -5356,6 +5357,7 @@ class RustEmbedderMarking final : public v8::machopo::EmbedderMarking {
 
   RustEmbedderMarking(void* data, const Fns* fns) : data_(data), fns_(*fns) {}
 
+  void Initialize() override { fns_.initialize(data_); }
   void Start() override { fns_.start(data_); }
   bool Advance(double max_duration_ms, bool in_atomic_pause) override {
     return fns_.advance(data_, max_duration_ms, in_atomic_pause);

@@ -643,6 +643,19 @@ Code changes are marked with `machopo:` comments.
   comes with `UserVisible`, `Atomics.waitAsync`'s with `UserBlocking`, and
   the four are not called past an override); `test_custom_platform` shows
   the default. machopo's `bindings` tests `platform_tasks`.
+- **Two-phase `EmbedderMarking::initialize` and `start`** (`src/machopo.rs`,
+  `src/binding.cc`, `v8` submodule `include/v8-machopo.h`,
+  `src/heap/cppgc-js/cpp-heap.cc`; 2026-12-08, found by machopo's
+  `scripts/test.py fuzz` under `--stress-per-context-marking-worklist`):
+  mirrors upstream `CppHeap::InitializeMarking` / `CppHeap::StartMarking`.
+  Previously `CppHeap::InitializeMarking` called `EmbedderMarking::Start()`,
+  letting the embedder's concurrent marker construct a `TracedMarker`
+  (`MarkingWorklists::Local`) while V8's main thread was still running
+  `MarkCompactCollector::StartMarking` (`CreateContextWorklists` mutating
+  `context_worklists_` and `worklist_by_context_`, triggering `unordered_map::at:
+  key not found` in debug builds and UB in release) and before incremental
+  marking activated marking flags, barriers and `traced_handles`. C++: the
+  prebuilt library changes.
 - **Resizable `ArrayBuffer` queries, allocation, and `size_t` `copy_contents`**
   (`src/array_buffer.rs`, `src/shared_array_buffer.rs`,
   `src/array_buffer_view.rs`, `src/binding.cc`, 2026-12-07): V8's public
