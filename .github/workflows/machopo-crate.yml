@@ -1,0 +1,74 @@
+# machopo: makes machopo's crate commit of a `machopo` commit, what Cargo
+# fetches of this fork when machopo depends on it by git: the commit's own
+# files, the V8 sources machopo/crate-v8-files.txt lists, and the release
+# whose prebuilt V8 it goes with (machopo/make_crate.py). machopo-release.yml
+# runs it after a release, for the release's commit; run it by hand for a
+# later commit that changes nothing the prebuilt V8 holds (its Rust, its
+# docs), naming the release it goes with. It builds the crate against that
+# release's prebuilt V8, then pushes the `machopo-crate` branch and the
+# commit's tag (`machopo-crate-<source, 12 digits>`), which machopo pins.
+
+name: machopo-crate
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      source:
+        description: The `machopo` commit (a full id)
+        required: true
+      tag:
+        description: The `machopo-v*` release whose prebuilt V8 it goes with
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  crate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SOURCE: ${{ inputs.source }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          fetch-depth: 0
+
+      # The crate takes a few of V8's sources, at the source's commit of
+      # the submodule; and goes after the branch's last commit.
+      - name: Fetch the v8 submodule and the crate branch
+        run: |
+          git -c core.longpaths=true submodule update --init --depth 1 v8
+          if git ls-remote --exit-code origin refs/heads/machopo-crate >/dev/null; then
+            git fetch origin +refs/heads/machopo-crate:refs/heads/machopo-crate
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Make the crate commit
+        run: python3 machopo/make_crate.py "$SOURCE" "$TAG" --commit | tee "$RUNNER_TEMP/crate.txt"
+
+      # As machopo builds it: the prebuilt V8 the crate's tag file names,
+      # from this repository's releases.
+      - name: Build it against the prebuilt V8
+        env:
+          RUSTY_V8_MIRROR: https://github.com/${{ github.repository }}/releases/download
+        run: |
+          dir=$(sed -n 's/^[0-9]* files of .* in //p' "$RUNNER_TEMP/crate.txt")
+          cd "$dir"
+          cargo check --locked --lib --features v8_enable_pointer_compression
+
+      - name: Push the branch and the tag
+        run: |
+          name=$(sed -n 's/^machopo-crate at .*, tagged //p' "$RUNNER_TEMP/crate.txt")
+          git push origin refs/heads/machopo-crate "refs/tags/$name"

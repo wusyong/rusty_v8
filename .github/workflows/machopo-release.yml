@@ -184,3 +184,13 @@ jobs:
         with:
           name: v8-${{ matrix.variant }}-${{ matrix.target }}
           path: dist/*
+
+  # machopo's crate commit of the release's commit, which machopo pins
+  # (machopo-crate.yml): once every prebuilt V8 is up.
+  crate:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/machopo-crate.yml
+    with:
+      source: ${{ github.sha }}
+      tag: ${{ github.ref_name }}
