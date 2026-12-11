@@ -68,10 +68,37 @@ under the names `build.rs` looks up:
 | `x86_64-unknown-linux-gnu` | release, debug |
 
 machopo points `RUSTY_V8_MIRROR` at
-`https://github.com/wusyong/rusty_v8/releases/download` and
-`RUSTY_V8_MIRROR_TAG` at the tag (machopo's `.cargo/config.toml`), and checks
-this repository out at the same tag: the Rust side and the library must
-come from the same commit, or the fork's own C functions don't link.
+`https://github.com/wusyong/rusty_v8/releases/download` (its
+`.cargo/config.toml`) and depends on this fork by git, at a crate commit
+(below), which names the release it goes with: the Rust side and the
+library must come from the same commit, or the fork's own C functions
+don't link.
+
+### Crate commits
+
+Cargo checks out every submodule of a git dependency, and V8's and
+Chromium's are gigabytes a build with the prebuilt V8 doesn't read. So
+machopo pins a commit of the `machopo-crate` branch instead of
+`machopo`'s: `machopo/make_crate.py` makes one of a `machopo` commit with
+the commit's own files (not its submodules, `.github/` or
+`.gitmodules`), the V8 sources machopo's `bindings` build script checks
+(`machopo/crate-v8-files.txt`), and `machopo-prebuilt-tag`, the release
+whose prebuilt V8 it goes with, which `build.rs` reads when
+`RUSTY_V8_MIRROR_TAG` isn't set. Each follows the branch's last commit
+(the branch's history isn't `machopo`'s), and is tagged
+`machopo-crate-<the machopo commit, 12 digits>`.
+
+`.github/workflows/machopo-crate.yml` makes the commit, builds the crate
+against the release's prebuilt V8, and pushes the branch and the tag.
+`machopo-release.yml` runs it after a release, for the release's commit.
+A later commit that changes only what the prebuilt V8 doesn't hold (the
+Rust, the docs, the CI, `machopo/`) goes with the last release: run
+`machopo-crate.yml` by hand with the commit and that release's tag; the
+script refuses a commit that changes more. Then move machopo's `v8`
+`rev` (its `Cargo.toml`) to the crate commit. A file machopo's
+`bindings` starts reading from V8 goes into `crate-v8-files.txt` first,
+in a new crate commit. The script's tests:
+`python3 machopo/make_crate_test.py`.
 
 Tags are `machopo-v<v8 crate version>-<n>`, e.g. `machopo-v152.2.0-29`, with `n`
 counting the releases of the fork on that version (until
@@ -81,7 +108,8 @@ release:
 1. Commit to `machopo` and push it.
 2. `git tag machopo-v152.2.0-<n+1> && git push origin machopo-v152.2.0-<n+1>`.
 3. Wait for the workflow (a few hours for a new V8; Windows is the
-   slowest), then move machopo's `RUSTY_V8_MIRROR_TAG` to the new tag.
+   slowest), which ends with the release's crate commit, then move
+   machopo's `v8` `rev` to it.
 
 The workflow compiles V8 through sccache and keeps the cache between runs
 (`actions/cache`, one per target and profile, keyed by the submodules and
@@ -674,6 +702,12 @@ Code changes are marked with `machopo:` comments.
   callers enforce bounds before calling it. C++: the prebuilt library changes.
 - **`.github/workflows/machopo-release.yml`**: builds and publishes machopo's
   prebuilt V8 (see "Releases").
+- **Crate commits** (`.github/workflows/machopo-crate.yml`, `machopo/`):
+  what machopo's git dependency fetches (see "Crate commits"). `Cargo.toml`
+  says `links = "v8"`, so that `build.rs` hands its dependents the crate's
+  directory (`cargo:root`, `DEP_V8_ROOT`), where machopo's `bindings` reads
+  V8's sources; and `build.rs` reads the release's tag from
+  `machopo-prebuilt-tag` when `RUSTY_V8_MIRROR_TAG` isn't set.
 - **`Cargo.lock`: bindgen 0.72.1 and clang-sys 1.9.1** (upstream locks
   0.72.0 and 1.8.1). Built with 0.72.0 on Windows, the generated binding
   names `RustObj`'s base `Wrappable` without its namespace, and with
