@@ -46,6 +46,16 @@ fn clang_resource_dir(clang_bin: &Path) -> Result<String, String> {
 }
 
 fn main() {
+  // machopo: the crate's directory, for its dependents (`DEP_V8_ROOT`, as
+  // `Cargo.toml` says `links = "v8"`): machopo's `bindings` checks V8's
+  // sources there, wherever Cargo put the crate (a git checkout, a path).
+  println!(
+    "cargo:root={}",
+    env::var("CARGO_MANIFEST_DIR").unwrap_or_default()
+  );
+  if prebuilt_tag_file().is_file() {
+    println!("cargo:rerun-if-changed={PREBUILT_TAG_FILE}");
+  }
   println!("cargo:rerun-if-changed=.gn");
   println!("cargo:rerun-if-changed=BUILD.gn");
   println!("cargo:rerun-if-changed=src/binding.cc");
@@ -809,6 +819,35 @@ struct UrlVars<'a> {
   file: &'a str,
 }
 
+/// machopo: a file beside `Cargo.toml` that names the release whose prebuilt
+/// V8 this source goes with. machopo's crate commits carry it
+/// (`machopo/make_crate.py`), so pinning one pins the V8 it links.
+const PREBUILT_TAG_FILE: &str = "machopo-prebuilt-tag";
+
+fn prebuilt_tag_file() -> PathBuf {
+  Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
+    .join(PREBUILT_TAG_FILE)
+}
+
+/// machopo: the tag `RUSTY_V8_MIRROR_TAG` names, else the one
+/// [`PREBUILT_TAG_FILE`] holds, if there is one.
+fn tag_override(
+  env_tag: Option<String>,
+  file: Option<String>,
+) -> Option<String> {
+  env_tag.or_else(|| {
+    let tag = file?.trim().to_string();
+    (!tag.is_empty()).then_some(tag)
+  })
+}
+
+fn mirror_tag_override() -> Option<String> {
+  tag_override(
+    env::var("RUSTY_V8_MIRROR_TAG").ok(),
+    fs::read_to_string(prebuilt_tag_file()).ok(),
+  )
+}
+
 /// The tag path segment under which prebuilt artifacts are looked up.
 /// `RUSTY_V8_MIRROR_TAG` overrides the default `v{version}` verbatim (no `v`
 /// is prepended), so mirrors can serve artifacts from e.g. the last published
@@ -875,7 +914,7 @@ fn candidate_urls(
 /// [`candidate_urls`] with all inputs read from the environment.
 fn artifact_url_candidates(file: &str) -> Vec<String> {
   let version = env::var("CARGO_PKG_VERSION").unwrap();
-  let tag_override = env::var("RUSTY_V8_MIRROR_TAG").ok();
+  let tag_override = mirror_tag_override();
   let tag = resolved_tag(tag_override.as_deref(), &version);
   let target = env::var("TARGET").unwrap();
   let features = prebuilt_features_suffix();
@@ -946,8 +985,7 @@ fn resolve_binding_source(
 /// survive switching mirrors without re-downloading identical bytes.
 fn artifact_cache_key(file: &str) -> String {
   let version = env::var("CARGO_PKG_VERSION").unwrap();
-  let tag =
-    resolved_tag(env::var("RUSTY_V8_MIRROR_TAG").ok().as_deref(), &version);
+  let tag = resolved_tag(mirror_tag_override().as_deref(), &version);
   format!("{tag}/{file}")
 }
 
@@ -2255,6 +2293,21 @@ edge [fontsize=10]
     features: "_ptrcomp",
     file: "librusty_v8_ptrcomp_release_x86_64-unknown-linux-gnu.a.gz",
   };
+
+  #[test]
+  fn test_tag_override() {
+    let file = || Some("machopo-v152.2.0-38\n".to_string());
+    assert_eq!(
+      tag_override(None, file()).as_deref(),
+      Some("machopo-v152.2.0-38")
+    );
+    assert_eq!(
+      tag_override(Some("nightly".to_string()), file()).as_deref(),
+      Some("nightly")
+    );
+    assert_eq!(tag_override(None, None), None);
+    assert_eq!(tag_override(None, Some(" \n".to_string())), None);
+  }
 
   #[test]
   fn test_resolved_tag() {
