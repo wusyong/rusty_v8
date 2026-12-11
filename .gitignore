@@ -1,0 +1,22 @@
+**/*.rs.bk
+**/*.orig
+
+.envrc
+
+/.vscode/
+/.idea/
+/target/
+/.cipd/
+
+third_party/android_ndk
+third_party/android_platform
+third_party/catapult
+third_party/llvm-build
+third_party/rust-toolchain
+
+# machopo: bindings the build script copies or downloads here, and what
+# it records of each (where it came from, its checksums).
+/gen/*.rs
+/gen/*.sum
+# machopo: the bytecode python3 caches next to machopo/*.py
+__pycache__/
