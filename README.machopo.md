@@ -94,7 +94,10 @@ against the release's prebuilt V8, and pushes the branch and the tag.
 A later commit that changes only what the prebuilt V8 doesn't hold (the
 Rust, the docs, the CI, `machopo/`) goes with the last release: run
 `machopo-crate.yml` by hand with the commit and that release's tag; the
-script refuses a commit that changes more. Then move machopo's `v8`
+script refuses a commit that changes more, unless told why the library
+stays the same anyway (`--prebuilt-unchanged`, the workflow's
+`prebuilt-unchanged`: for a change checked by hand, as `links` in
+`Cargo.toml`), which the commit's message keeps. Then move machopo's `v8`
 `rev` (its `Cargo.toml`) to the crate commit. A file machopo's
 `bindings` starts reading from V8 goes into `crate-v8-files.txt` first,
 in a new crate commit. The script's tests:

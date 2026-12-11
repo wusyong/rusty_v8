@@ -4,7 +4,8 @@
 # whose prebuilt V8 it goes with (machopo/make_crate.py). machopo-release.yml
 # runs it after a release, for the release's commit; run it by hand for a
 # later commit that changes nothing the prebuilt V8 holds (its Rust, its
-# docs), naming the release it goes with. It builds the crate against that
+# docs), naming the release it goes with (or, with `prebuilt-unchanged`,
+# one whose change to it was checked by hand to leave the library alike). It builds the crate against that
 # release's prebuilt V8, then pushes the `machopo-crate` branch and the
 # commit's tag (`machopo-crate-<source, 12 digits>`), which machopo pins.
 
@@ -27,6 +28,12 @@ on:
       tag:
         description: The `machopo-v*` release whose prebuilt V8 it goes with
         required: true
+      prebuilt-unchanged:
+        description: >-
+          Only if the source changed what the prebuilt V8 holds and you
+          checked the library stays the same (as `links` in Cargo.toml):
+          why, for the commit's message. Empty: the script refuses it
+        default: ""
 
 permissions:
   contents: write
@@ -38,6 +45,7 @@ jobs:
     env:
       SOURCE: ${{ inputs.source }}
       TAG: ${{ inputs.tag }}
+      UNCHANGED: ${{ inputs.prebuilt-unchanged }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,7 +64,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Make the crate commit
-        run: python3 machopo/make_crate.py "$SOURCE" "$TAG" --commit | tee "$RUNNER_TEMP/crate.txt"
+        run: |
+          set -o pipefail
+          python3 machopo/make_crate.py "$SOURCE" "$TAG" --commit --prebuilt-unchanged "$UNCHANGED" | tee "$RUNNER_TEMP/crate.txt"
 
       # As machopo builds it: the prebuilt V8 the crate's tag file names,
       # from this repository's releases.

@@ -7,7 +7,9 @@ fork with a `v8` submodule, tagged as a release.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -160,9 +162,31 @@ class MakeCrate(unittest.TestCase):
         self.assertEqual(make_crate.commit_files(self.fork, files, self.release, "machopo-v1-1")[0], first)
         later = commit(self.fork, {"src/lib.rs": b"pub fn b() {}\n"}, "Rust")
         files = make_crate.crate_files(self.fork, later, "machopo-v1-1")
-        second, _ = make_crate.commit_files(self.fork, files, later, "machopo-v1-1")
+        second, _ = make_crate.commit_files(self.fork, files, later, "machopo-v1-1", "only links")
         self.assertEqual(git(self.fork, "rev-parse", f"{second}^"), first)
         self.assertEqual(git(self.fork, "rev-parse", "machopo-crate"), second)
+        self.assertIn("Prebuilt unchanged: only links", git(self.fork, "log", "-1", "--format=%B", second))
+        self.assertNotIn("Prebuilt unchanged", git(self.fork, "log", "-1", "--format=%B", first))
+
+    def run_main(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with (
+            mock.patch.object(make_crate, "ROOT", self.fork),
+            mock.patch.object(sys, "argv", ["make_crate.py", *args]),
+            contextlib.redirect_stdout(out),
+        ):
+            return make_crate.main(), out.getvalue()
+
+    def test_a_source_past_what_the_prebuilt_holds_goes_only_when_told_why(self) -> None:
+        later = commit(self.fork, {"Cargo.toml": b'[package]\nname = "v8"\nlinks = "v9"\n'}, "links")
+        code, out = self.run_main(later, "machopo-v1-1", "--commit")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("machopo-crate at", out)
+        self.assertEqual(git(self.fork, "branch", "--list", "machopo-crate"), "")
+        code, out = self.run_main(later, "machopo-v1-1", "--commit", "--prebuilt-unchanged", "links only")
+        self.assertEqual(code, 0, out)
+        self.assertIn("going with machopo-v1-1 anyway: links only", out)
+        self.assertIn("Prebuilt unchanged: links only", git(self.fork, "log", "-1", "--format=%B", "machopo-crate"))
 
 
 if __name__ == "__main__":

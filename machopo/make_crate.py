@@ -109,11 +109,15 @@ def write_files(files: dict[str, tuple[str, bytes]], out: Path) -> None:
             target.chmod(0o755)
 
 
-def commit_files(repo: Path, files: dict[str, tuple[str, bytes]], source: str, tag: str) -> tuple[str, str]:
+def commit_files(
+    repo: Path, files: dict[str, tuple[str, bytes]], source: str, tag: str, unchanged: str = ""
+) -> tuple[str, str]:
     """Commits `files` on `BRANCH`, in a scratch index (the checkout's own
     index and files stay as they are), and tags it. The branch's last
     commit is the only parent, if there is one; a commit of the same tree
-    as it is that commit itself. Returns the commit and its tag."""
+    as it is that commit itself. Returns the commit and its tag.
+    `unchanged` is why the release's prebuilt V8 still goes with a source
+    that changed what it holds (`--prebuilt-unchanged`), for the message."""
     name = f"machopo-crate-{source[:12]}"
     with tempfile.TemporaryDirectory() as scratch:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
@@ -139,6 +143,8 @@ def commit_files(repo: Path, files: dict[str, tuple[str, bytes]], source: str, t
         commit = parent
     else:
         message = f"Crate of {source[:12]} for {tag}\n\nSource: {source}\nPrebuilt: {tag}\n"
+        if unchanged:
+            message += f"Prebuilt unchanged: {unchanged}\n"
         commit = git(repo, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)
         git(repo, "update-ref", f"refs/heads/{BRANCH}", commit, *([parent] if parent else []))
     git(repo, "tag", "--force", name, commit)
@@ -156,20 +162,29 @@ def main() -> int:
     parser.add_argument("source", help="the machopo commit")
     parser.add_argument("tag", help="the machopo-v* release whose prebuilt V8 it goes with")
     parser.add_argument("--commit", action="store_true", help=f"commit the files on {BRANCH} and tag the commit")
+    parser.add_argument(
+        "--prebuilt-unchanged",
+        metavar="WHY",
+        default="",
+        help="go with the release although the source changed what its prebuilt V8 holds, which a person "
+        "checked doesn't change the library (as `links` in Cargo.toml); WHY goes in the commit's message",
+    )
     args = parser.parse_args()
     source = git(ROOT, "rev-parse", "--verify", f"{args.source}^{{commit}}")
     git(ROOT, "rev-parse", "--verify", f"{args.tag}^{{commit}}")
     problems = past_prebuilt_problems(ROOT, args.tag, source)
     for problem in problems:
         print(problem)
-    if problems:
+    if problems and not args.prebuilt_unchanged:
         return 1
+    if problems:
+        print(f"going with {args.tag} anyway: {args.prebuilt_unchanged}")
     files = crate_files(ROOT, source, args.tag)
     out = Path(tempfile.mkdtemp(prefix="machopo-crate-"))
     write_files(files, out)
     print(f"{len(files)} files of {source[:12]} for {args.tag} in {out}")
     if args.commit:
-        commit, name = commit_files(ROOT, files, source, args.tag)
+        commit, name = commit_files(ROOT, files, source, args.tag, args.prebuilt_unchanged)
         print(f"{BRANCH} at {commit}, tagged {name}")
     return 0
 
