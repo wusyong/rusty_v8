@@ -2671,7 +2671,9 @@ const v8::Object* v8__Context__NewRemoteContext(
   // to Context::New, not one given here. Cleared, so that either way the
   // proxy returned wraps nothing, for the embedder to wrap its new window.
   if (global_object != nullptr) {
-    v8::Object::Wrap(isolate, proxy, nullptr, v8::CppHeapPointerTag::kDefaultTag);
+    // Any tag: there is no object. V8 has no `kDefaultTag` with its sandbox.
+    v8::Object::Wrap(isolate, proxy, nullptr,
+                     v8::CppHeapPointerTag::kFirstEmbedderWrappableTag);
   }
   return local_to_ptr(proxy);
 }

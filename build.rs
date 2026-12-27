@@ -440,6 +440,9 @@ fn build_v8(is_asan: bool) {
         "v8_enable_pointer_compression=true",
         // Note that sandbox requires shared_ro_heap and verify_heap
         // to be true/default
+        // machopo: on by default with a debug V8, a check of V8's own of the
+        // code it makes, which needs two disassemblers this checkout has not.
+        "v8_enable_generated_code_validator=false",
       ]
     } else {
       let mut opts = vec![

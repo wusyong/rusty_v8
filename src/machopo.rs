@@ -598,13 +598,17 @@ unsafe fn object_of(
 /// wrapper wrapping nothing yet, or another tag's object, gives `None`.
 /// Debug builds check it against the glue's.
 ///
+/// It holds with V8's sandbox, where whoever wrote over V8's heap chose what
+/// is read here as the handle: any 32 bits are an index in the table (V8
+/// asserts it holds them all), which is outside the sandbox, and an entry
+/// with the tag is an object of that tag's, alive (V8 marks both at once, and
+/// takes the entries it didn't mark away in the same pause). So it may be
+/// another object than the receiver's, of the type asked for, or `None`.
+///
 /// # Safety
 ///
 /// `wrapper` is a receiver that a callback's `Signature` checked (or an
-/// interceptor's holder, an object of its template's), in a V8 without its
-/// sandbox (with it, an object's fields are no witness to what it is:
-/// there is no such function then, so its callers don't build).
-#[cfg(not(feature = "v8_enable_sandbox"))]
+/// interceptor's holder, an object of its template's).
 #[inline(always)]
 pub unsafe fn unwrap_receiver(
   isolate: &mut Isolate,

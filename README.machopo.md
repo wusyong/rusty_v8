@@ -227,7 +227,7 @@ the prebuilt library: a change to one needs a release.
   callback's isolate, receiver, arguments and return value
   (`ReturnValue::set_global`, `set_weak`, `set_traced` too), the isolate's
   data slots, an API wrapper's object (`unwrap`; `unwrap_receiver` for a
-  receiver its signature checked, only without V8's sandbox), a one-byte
+  receiver its signature checked), a one-byte
   string's characters, whether a value is a string or a Smi, and an
   internalized string's hash.
   Where V8 keeps each comes from V8: `machopo_layout.h` takes what its public
