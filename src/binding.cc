@@ -29,6 +29,7 @@
 #include "v8-platform.h"
 #include "v8-profiler.h"
 #include "v8.h"
+#include "v8-machopo.h"  // machopo: the embedder heap marking with V8
 #include "v8/src/execution/isolate-inl.h"
 #include "v8/src/execution/isolate.h"
 #include "v8/src/execution/microtask-queue.h"
@@ -5880,5 +5881,280 @@ size_t simdutf__binary_to_base64(const char* input, size_t length, char* output,
 
 }  // extern "C"
 
+// machopo: the embedder heap marking with V8's major GCs (v8/include/v8-machopo.h,
+// in machopo's V8 fork), for machopo's `bindings`.
+namespace {
+
+// An EmbedderMarking whose methods are Rust functions, called with `data`.
+class RustEmbedderMarking final : public v8::machopo::EmbedderMarking {
+ public:
+  struct Fns {
+    void (*initialize)(void* data);
+    void (*start)(void* data);
+    bool (*advance)(void* data, double max_duration_ms, bool in_atomic_pause);
+    bool (*is_done)(void* data);
+    size_t (*end)(void* data);
+    void* (*new_local)(void* data);
+    void (*hand)(void* data, void* local, void* object);
+    void (*publish)(void* data, void* local);
+    bool (*is_local_empty)(void* data, void* local);
+    void (*delete_local)(void* data, void* local);
+  };
+
+  RustEmbedderMarking(void* data, const Fns* fns) : data_(data), fns_(*fns) {}
+
+  void Initialize() override { fns_.initialize(data_); }
+  void Start() override { fns_.start(data_); }
+  bool Advance(double max_duration_ms, bool in_atomic_pause) override {
+    return fns_.advance(data_, max_duration_ms, in_atomic_pause);
+  }
+  bool IsDone() override { return fns_.is_done(data_); }
+  size_t End() override { return fns_.end(data_); }
+  void* NewLocal() override { return fns_.new_local(data_); }
+  // The locals' functions don't read the data: null is passed.
+  void Hand(void* local, void* object) override {
+    if (local) fns_.hand(nullptr, local, object);
+  }
+  void Publish(void* local) override {
+    if (local) fns_.publish(nullptr, local);
+  }
+  bool IsLocalEmpty(void* local) override {
+    return !local || fns_.is_local_empty(nullptr, local);
+  }
+  void DeleteLocal(void* local) override {
+    if (local) fns_.delete_local(nullptr, local);
+  }
+
+ private:
+  void* data_;
+  Fns fns_;
+};
+
+}  // namespace
+
+extern "C" {
+
+RustEmbedderMarking* v8__machopo__EmbedderMarking__NEW(
+    void* data, const RustEmbedderMarking::Fns* fns) {
+  return new RustEmbedderMarking(data, fns);
+}
+
+// Deleted once no GC marks (v8__machopo__FinishMarking) and the CppHeap no
+// longer has it: no V8 thread calls it any more, and its locals are gone
+// with the marking states that held them.
+void v8__machopo__EmbedderMarking__DELETE(RustEmbedderMarking* marking) {
+  delete marking;
+}
+
+// Finishes a major GC's marking that runs (Chrome finishes its GC before it
+// detaches a CppHeap from its isolate): afterwards no V8 thread marks, nor
+// calls the embedder marking, until the next GC starts.
+void v8__machopo__FinishMarking(v8::Isolate* isolate) {
+  v8::machopo::FinishMarking(isolate);
+}
+
+void v8__machopo__SetEmbedderMarking(v8::CppHeap* heap,
+                                 RustEmbedderMarking* marking) {
+  v8::machopo::SetEmbedderMarking(heap, marking);
+}
+
+void v8__machopo__ReportEmbedderUsedSize(v8::Isolate* isolate, size_t used) {
+  v8::machopo::ReportEmbedderUsedSize(isolate, used);
+}
+
+void v8__machopo__Wrap(v8::Isolate* isolate, const v8::Object* wrapper,
+                   void* object, uint16_t tag) {
+  v8::machopo::Wrap(isolate, ptr_to_local(wrapper), object, tag);
+}
+
+// A shallow copy of `object` (V8's Object::Clone): a new wrapper from a
+// boilerplate one, as Blink's V8PerContextData::CreateWrapperFromCache.
+const v8::Object* v8__machopo__Object__Clone(v8::Isolate* isolate,
+                                         const v8::Object* object) {
+  return local_to_ptr(ptr_to_local(object)->Clone(isolate));
+}
+
 // machopo: a getter whose result V8 reads from a private property of its
 // holder once there is one (Blink's [CachedAccessor]; src/machopo.rs).
+const v8::FunctionTemplate* v8__machopo__FunctionTemplate__NewWithCache(
+    v8::Isolate* isolate, v8::FunctionCallback callback,
+    const v8::Private* cache, const v8::Signature* signature_or_null,
+    int length, v8::SideEffectType side_effect_type) {
+  return local_to_ptr(v8::FunctionTemplate::NewWithCache(
+      isolate, callback, ptr_to_local(cache), v8::Local<v8::Value>(),
+      ptr_to_local(signature_or_null), length, side_effect_type));
+}
+
+void* v8__machopo__Unwrap(v8::Isolate* isolate, const v8::Object* wrapper,
+                      uint16_t tag) {
+  return v8::machopo::Unwrap(isolate, ptr_to_local(wrapper), tag);
+}
+
+// An embedder heap's object's reference to its wrapper, in the object (8
+// bytes the embedder heap never reads): a droppable TracedReference, as
+// Blink's main world wrapper.
+void v8__machopo__TracedReference__SetDroppable(v8::Isolate* isolate,
+                                            v8::TracedReference<v8::Object>* slot,
+                                            const v8::Object* value) {
+  slot->Reset(isolate, ptr_to_local(value),
+              v8::TracedReference<v8::Object>::IsDroppable{});
+}
+
+v8::machopo::TracedMarker* v8__machopo__TracedMarker__NEW(v8::Isolate* isolate) {
+  return new v8::machopo::TracedMarker(isolate);
+}
+
+void v8__machopo__TracedMarker__DELETE(v8::machopo::TracedMarker* marker) {
+  delete marker;
+}
+
+void v8__machopo__TracedMarker__Mark(v8::machopo::TracedMarker* marker,
+                                 const v8::TracedReference<v8::Data>* ref) {
+  marker->Mark(*ref);
+}
+
+void v8__machopo__TracedMarker__Publish(v8::machopo::TracedMarker* marker) {
+  marker->Publish();
+}
+
+}  // extern "C"
+
+// machopo: a parallel job of machopo's GC (Rust's `gc::Job`) on V8's platform, so
+// that the embedder heap's GC shares V8's workers, as cppgc's does.
+namespace {
+
+// A JobTask whose run and concurrency are Rust functions, called with
+// `data`, which the task owns: `drop` frees it when V8 deletes the task
+// (which may be after the job is joined or cancelled, on any thread).
+class RustJobTask final : public v8::JobTask {
+ public:
+  struct Fns {
+    void (*run)(void* data, v8::JobDelegate* delegate);
+    size_t (*max_concurrency)(void* data, size_t worker_count);
+    void (*drop)(void* data);
+  };
+
+  RustJobTask(void* data, const Fns* fns) : data_(data), fns_(*fns) {}
+  ~RustJobTask() override { fns_.drop(data_); }
+
+  void Run(v8::JobDelegate* delegate) override { fns_.run(data_, delegate); }
+  size_t GetMaxConcurrency(size_t worker_count) const override {
+    return fns_.max_concurrency(data_, worker_count);
+  }
+
+ private:
+  void* data_;
+  Fns fns_;
+};
+
+}  // namespace
+
+extern "C" {
+
+v8::JobHandle* v8__machopo__Platform__PostJob(v8::Platform* platform,
+                                          bool user_blocking, void* data,
+                                          const RustJobTask::Fns* fns) {
+  return platform
+      ->PostJob(user_blocking ? v8::TaskPriority::kUserBlocking
+                              : v8::TaskPriority::kUserVisible,
+                std::make_unique<RustJobTask>(data, fns))
+      .release();
+}
+
+void v8__machopo__JobHandle__NotifyConcurrencyIncrease(v8::JobHandle* handle) {
+  handle->NotifyConcurrencyIncrease();
+}
+
+void v8__machopo__JobHandle__Cancel(v8::JobHandle* handle) {
+  handle->Cancel();
+  delete handle;
+}
+
+bool v8__machopo__JobDelegate__ShouldYield(v8::JobDelegate* delegate) {
+  return delegate->ShouldYield();
+}
+
+void v8__machopo__JobDelegate__NotifyConcurrencyIncrease(
+    v8::JobDelegate* delegate) {
+  delegate->NotifyConcurrencyIncrease();
+}
+
+}  // extern "C"
+
+// machopo: V8's scavenge drops an unmodified wrapper whose droppable reference
+// an embedder heap's object holds (reclaim_unmodified_wrappers): the
+// embedder finds that object through the wrapper (any of machopo's tags) and
+// resets its reference, as Blink's V8EmbedderRootsHandler does.
+namespace {
+
+class RustRootsHandler final : public v8::EmbedderRootsHandler {
+ public:
+  using ResetRootFn = void (*)(void* data, void* object,
+                               const v8::TracedReference<v8::Value>* handle);
+  using TryResetRootFn = bool (*)(void* data, void* object,
+                                  const v8::TracedReference<v8::Value>* handle);
+
+  RustRootsHandler(v8::Isolate* isolate, void* data, ResetRootFn reset_root,
+                   TryResetRootFn try_reset_root)
+      : isolate_(isolate),
+        data_(data),
+        reset_root_(reset_root),
+        try_reset_root_(try_reset_root) {}
+
+  void ResetRoot(const v8::TracedReference<v8::Value>& handle) override {
+    void* object = v8::Object::Unwrap<void>(
+        isolate_, handle.As<v8::Object>(), v8::machopo::kTagRange);
+    if (object) reset_root_(data_, object, &handle);
+  }
+
+  // On V8's threads, in parallel, a handle each (Blink's BlinkRootsHandler
+  // resets its reference there too): resetting the reference frees the
+  // node V8 passes, in the block that thread processes, which V8 allows
+  // then (TracedHandles::FreeNode with disable_block_handling_on_free_). A
+  // wrapper of no object of the tags is left to ResetRoot.
+  bool TryResetRoot(const v8::TracedReference<v8::Value>& handle) override {
+    void* object = v8::Object::Unwrap<void>(
+        isolate_, handle.As<v8::Object>(), v8::machopo::kTagRange);
+    return object && try_reset_root_(data_, object, &handle);
+  }
+
+ private:
+  v8::Isolate* isolate_;
+  void* data_;
+  ResetRootFn reset_root_;
+  TryResetRootFn try_reset_root_;
+};
+
+}  // namespace
+
+extern "C" {
+
+RustRootsHandler* v8__machopo__RootsHandler__NEW(
+    v8::Isolate* isolate, void* data, RustRootsHandler::ResetRootFn reset_root,
+    RustRootsHandler::TryResetRootFn try_reset_root) {
+  auto* handler =
+      new RustRootsHandler(isolate, data, reset_root, try_reset_root);
+  isolate->SetEmbedderRootsHandler(handler);
+  return handler;
+}
+
+// Unregistered and deleted, on the isolate's thread: V8 calls it only in
+// its scavenges (ResetRoot on that thread, TryResetRoot on its workers,
+// joined before the scavenge ends), so none runs meanwhile.
+void v8__machopo__RootsHandler__DELETE(v8::Isolate* isolate,
+                                   RustRootsHandler* handler) {
+  isolate->SetEmbedderRootsHandler(nullptr);
+  delete handler;
+}
+
+// Resets `slot` if it refers to what `handle` does: the reference V8 asks
+// to reset, of the object `ResetRoot` found.
+bool v8__machopo__TracedReference__ResetIfSame(
+    v8::TracedReference<v8::Object>* slot,
+    const v8::TracedReference<v8::Value>* handle) {
+  if (*slot != *handle) return false;
+  slot->Reset();
+  return true;
+}
+
+}  // extern "C"

@@ -88,6 +88,7 @@ mod wasm;
 pub mod crdtp;
 pub mod inspector;
 pub mod json;
+pub mod machopo; // machopo: an embedder heap marking with V8's major GCs
 pub mod machopo_trace; // machopo: a Perfetto trace of the process
 pub mod script_compiler;
 pub mod simdutf;
