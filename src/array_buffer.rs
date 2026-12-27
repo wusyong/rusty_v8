@@ -57,6 +57,8 @@ unsafe extern "C" {
   ) -> bool;
   fn v8__ArrayBuffer__IsImmutable(this: *const ArrayBuffer) -> bool;
   fn v8__ArrayBuffer__ByteLength(this: *const ArrayBuffer) -> usize;
+  // machopo: `ArrayBuffer::max_byte_length`.
+  fn v8__ArrayBuffer__MaxByteLength(this: *const ArrayBuffer) -> usize;
   fn v8__ArrayBuffer__GetBackingStore(
     this: *const ArrayBuffer,
   ) -> SharedRef<BackingStore>;
@@ -700,6 +702,13 @@ impl ArrayBuffer {
   #[inline(always)]
   pub fn byte_length(&self) -> usize {
     unsafe { v8__ArrayBuffer__ByteLength(self) }
+  }
+
+  // machopo: V8's `ArrayBuffer::MaxByteLength`.
+  /// Maximum length in bytes.
+  #[inline(always)]
+  pub fn max_byte_length(&self) -> usize {
+    unsafe { v8__ArrayBuffer__MaxByteLength(self) }
   }
 
   /// Returns true if this ArrayBuffer may be resized by user JavaScript code,

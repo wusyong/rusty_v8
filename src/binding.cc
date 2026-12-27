@@ -2455,8 +2455,9 @@ bool v8__ArrayBufferView__HasBuffer(const v8::ArrayBufferView& self) {
   return ptr_to_local(&self)->HasBuffer();
 }
 
+// machopo: take `size_t` like `v8::ArrayBufferView::CopyContents`.
 size_t v8__ArrayBufferView__CopyContents(const v8::ArrayBufferView& self,
-                                         void* dest, int byte_length) {
+                                         void* dest, size_t byte_length) {
   return ptr_to_local(&self)->CopyContents(dest, byte_length);
 }
 
@@ -2563,6 +2564,11 @@ const v8::ArrayBuffer* v8__ArrayBuffer__New__with_backing_store(
 
 size_t v8__ArrayBuffer__ByteLength(const v8::ArrayBuffer& self) {
   return self.ByteLength();
+}
+
+// machopo: `ArrayBuffer::max_byte_length`.
+size_t v8__ArrayBuffer__MaxByteLength(const v8::ArrayBuffer& self) {
+  return self.MaxByteLength();
 }
 
 const v8::DataView* v8__DataView__New(const v8::ArrayBuffer& ab, size_t offset,
@@ -3512,6 +3518,12 @@ const v8::SharedArrayBuffer* v8__SharedArrayBuffer__New__with_backing_store(
 
 size_t v8__SharedArrayBuffer__ByteLength(const v8::SharedArrayBuffer& self) {
   return self.ByteLength();
+}
+
+// machopo: `SharedArrayBuffer::max_byte_length`.
+size_t v8__SharedArrayBuffer__MaxByteLength(
+    const v8::SharedArrayBuffer& self) {
+  return self.MaxByteLength();
 }
 
 two_pointers_t v8__SharedArrayBuffer__GetBackingStore(

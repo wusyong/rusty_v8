@@ -5,8 +5,6 @@ use crate::Local;
 use crate::SharedRef;
 use crate::binding::memory_span_t;
 use crate::scope::PinScope;
-use crate::support::int;
-use std::convert::TryInto;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 
@@ -20,10 +18,11 @@ unsafe extern "C" {
   fn v8__ArrayBufferView__ByteLength(this: *const ArrayBufferView) -> usize;
   fn v8__ArrayBufferView__ByteOffset(this: *const ArrayBufferView) -> usize;
   fn v8__ArrayBufferView__HasBuffer(this: *const ArrayBufferView) -> bool;
+  // machopo: `byte_length` is `size_t` in V8's `ArrayBufferView::CopyContents`.
   fn v8__ArrayBufferView__CopyContents(
     this: *const ArrayBufferView,
     dest: *mut c_void,
-    byte_length: int,
+    byte_length: usize,
   ) -> usize;
   fn v8__ArrayBufferView__GetContents(
     this: *const ArrayBufferView,
@@ -86,10 +85,11 @@ impl ArrayBufferView {
   #[inline(always)]
   pub fn copy_contents(&self, dest: &mut [u8]) -> usize {
     unsafe {
+      // machopo: pass `usize` without `i32` truncation panic.
       v8__ArrayBufferView__CopyContents(
         self,
         dest.as_mut_ptr() as *mut c_void,
-        dest.len().try_into().unwrap(),
+        dest.len(),
       )
     }
   }
@@ -101,10 +101,11 @@ impl ArrayBufferView {
   #[inline(always)]
   pub fn copy_contents_uninit(&self, dest: &mut [MaybeUninit<u8>]) -> usize {
     unsafe {
+      // machopo: pass `usize` without `i32` truncation panic.
       v8__ArrayBufferView__CopyContents(
         self,
         dest.as_mut_ptr() as *mut c_void,
-        dest.len().try_into().unwrap(),
+        dest.len(),
       )
     }
   }

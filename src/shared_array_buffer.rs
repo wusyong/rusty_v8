@@ -26,6 +26,10 @@ unsafe extern "C" {
   ) -> *const SharedArrayBuffer;
   fn v8__SharedArrayBuffer__ByteLength(this: *const SharedArrayBuffer)
   -> usize;
+  // machopo: `v8::SharedArrayBuffer::MaxByteLength`.
+  fn v8__SharedArrayBuffer__MaxByteLength(
+    this: *const SharedArrayBuffer,
+  ) -> usize;
   fn v8__SharedArrayBuffer__GetBackingStore(
     this: *const SharedArrayBuffer,
   ) -> SharedRef<BackingStore>;
@@ -97,6 +101,13 @@ impl SharedArrayBuffer {
   pub fn data(&self) -> Option<NonNull<c_void>> {
     let raw_ptr = unsafe { v8__SharedArrayBuffer__Data(self) };
     NonNull::new(raw_ptr)
+  }
+
+  // machopo: V8's `SharedArrayBuffer::MaxByteLength`.
+  /// Maximum length in bytes.
+  #[inline(always)]
+  pub fn max_byte_length(&self) -> usize {
+    unsafe { v8__SharedArrayBuffer__MaxByteLength(self) }
   }
 
   /// Get a shared pointer to the backing store of this array buffer. This
