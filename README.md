@@ -1,6 +1,6 @@
 # Rusty V8 Binding
 
-V8 Version: 15.2.124.1
+V8 Version: 15.8.62.23
 
 [![ci](https://github.com/denoland/rusty_v8/actions/workflows/ci.yml/badge.svg)](https://github.com/denoland/rusty_v8/actions)
 [![crates](https://img.shields.io/crates/v/v8.svg)](https://crates.io/crates/v8)
@@ -253,7 +253,7 @@ unreliable, so source builds must populate its pinned debugger visualizers:
 
 ```bash
 mkdir -p tools/win
-curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/faefd1b6fa9eeb033ad6fe60368ccb9bf908cbd0.tar.gz |
+curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz |
   tar -xz -C tools/win
 ```
 
@@ -399,3 +399,5 @@ $ V8_FROM_SOURCE=1 cargo build --release
 rusty_v8 includes experimental support for certain feature(s) that may be useful in security focused contexts but are not as well tested and do not undergo any sort of CI related testing or prebuilt archives. Due to their experimental status, these features require either ``V8_FROM_SOURCE=1`` to be set or the use of a custom-built archive of v8. 
 
 - ``v8_enable_sandbox``: Enables v8 sandbox mode. The v8 sandbox enables improved safety while executing potentially malicious JavaScript code through the use of memory cages. Note that the v8 sandbox will allocate ~1TB of virtual memory (although this should not be an issue as many operating systems allow 128-256TB of virtual memory per process). Creating isolates with the sandbox enabled comes with API limitations and may have increased overhead. Note that enabling the V8 sandbox also implies pointer compression to be enabled as well.
+
+- ``v8_enable_multi_cage``: Builds pointer compression in multi-cage mode, giving each isolate group its own pointer compression cage. This is what ``v8::IsolateGroup::create()`` requires; without it ``v8::IsolateGroup::can_create_new_groups()`` returns false and only the default group exists. Use it to get past the 4GB per-group heap ceiling that pointer compression otherwise imposes, by spreading isolates over several groups. This mode turns off partition_alloc and the external code space, and is mutually exclusive with ``v8_enable_sandbox``, which requires a shared cage. Enabling it also implies pointer compression. Unlike the prebuilt ``_ptrcomp`` archives, nothing is published for this configuration, so the build script requires either ``V8_FROM_SOURCE=1`` or a matching ``RUSTY_V8_ARCHIVE``, and refuses to proceed otherwise rather than silently linking a shared-cage library in which isolate groups cannot be created.

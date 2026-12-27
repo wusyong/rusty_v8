@@ -223,17 +223,16 @@ impl<'cb> ReturnValue<'cb, Value> {
 // `ReturnValue::SetInternal` does. Debug builds write it V8's way too and
 // check the two are the same.
 #[cfg(feature = "v8_enable_pointer_compression")]
-mod static_roots {
-  pub(super) const UNDEFINED: usize = 0x11;
-  pub(super) const NULL: usize = 0x2d;
-  pub(super) const TRUE: usize = 0x71;
-  pub(super) const FALSE: usize = 0x55;
-  pub(super) const EMPTY_STRING: usize = 0x49;
-}
+use crate::binding::{
+  v8__machopo__kEmptyString as EMPTY_STRING, v8__machopo__kFalseValue as FALSE,
+  v8__machopo__kNullValue as NULL, v8__machopo__kTrueValue as TRUE,
+  v8__machopo__kUndefinedValue as UNDEFINED,
+};
 
-/// machopo: the largest Smi: 31-bit Smis with pointer compression.
+/// machopo: the largest Smi.
 #[cfg(feature = "v8_enable_pointer_compression")]
-const SMI_MAX: i64 = (1 << 30) - 1;
+const SMI_MAX: i64 =
+  (1 << (crate::binding::v8__machopo__kSmiValueSize - 1)) - 1;
 
 #[cfg(feature = "v8_enable_pointer_compression")]
 impl<T> ReturnValue<'_, T> {
@@ -437,13 +436,7 @@ where
   pub fn set_bool(&mut self, value: bool) {
     #[cfg(feature = "v8_enable_pointer_compression")]
     self.set_checked(
-      |rv| {
-        rv.set_internal(if value {
-          static_roots::TRUE
-        } else {
-          static_roots::FALSE
-        })
-      },
+      |rv| rv.set_internal(if value { TRUE } else { FALSE }),
       |raw| unsafe { v8__ReturnValue__Value__Set__Bool(raw, value) },
     );
     #[cfg(not(feature = "v8_enable_pointer_compression"))]
@@ -485,7 +478,7 @@ where
   pub fn set_null(&mut self) {
     #[cfg(feature = "v8_enable_pointer_compression")]
     self.set_checked(
-      |rv| rv.set_internal(static_roots::NULL),
+      |rv| rv.set_internal(NULL),
       |raw| unsafe { v8__ReturnValue__Value__SetNull(raw) },
     );
     #[cfg(not(feature = "v8_enable_pointer_compression"))]
@@ -498,7 +491,7 @@ where
   pub fn set_undefined(&mut self) {
     #[cfg(feature = "v8_enable_pointer_compression")]
     self.set_checked(
-      |rv| rv.set_internal(static_roots::UNDEFINED),
+      |rv| rv.set_internal(UNDEFINED),
       |raw| unsafe { v8__ReturnValue__Value__SetUndefined(raw) },
     );
     #[cfg(not(feature = "v8_enable_pointer_compression"))]
@@ -511,7 +504,7 @@ where
   pub fn set_empty_string(&mut self) {
     #[cfg(feature = "v8_enable_pointer_compression")]
     self.set_checked(
-      |rv| rv.set_internal(static_roots::EMPTY_STRING),
+      |rv| rv.set_internal(EMPTY_STRING),
       |raw| unsafe { v8__ReturnValue__Value__SetEmptyString(raw) },
     );
     #[cfg(not(feature = "v8_enable_pointer_compression"))]
@@ -557,14 +550,15 @@ pub struct FunctionCallbackInfoParts<'cb> {
 // (`values_`, `include/v8-function-callback.h`), which V8's header reads
 // inline; reading them here spares a C++ call each (the isolate, the
 // receiver, the return value's slot, the arguments' count and each
-// argument). The indices are the header's, with no embedded constant
-// pool (arm64, x64); debug builds check each read against V8's own.
+// argument). Debug builds check each read against V8's own.
 mod frame {
-  pub(super) const ARGC: isize = 0;
-  pub(super) const ISOLATE: isize = 5;
-  pub(super) const RETURN_VALUE: isize = 6;
-  pub(super) const RECEIVER: isize = 9;
-  pub(super) const FIRST_ARGUMENT: isize = 10;
+  pub(super) use crate::binding::{
+    v8__machopo__kArgcIndex as ARGC,
+    v8__machopo__kFirstJSArgumentIndex as FIRST_ARGUMENT,
+    v8__machopo__kIsolateIndex as ISOLATE,
+    v8__machopo__kReceiverIndex as RECEIVER,
+    v8__machopo__kReturnValueIndex as RETURN_VALUE,
+  };
 }
 
 impl FunctionCallbackInfo {
@@ -1242,7 +1236,7 @@ where
 
 /// A builder to construct the properties of a Function or FunctionTemplate.
 pub struct FunctionBuilder<'s, T> {
-  pub(crate) callback: FunctionCallback,
+  pub(crate) callback: Option<FunctionCallback>,
   pub(crate) data: Option<Local<'s, Value>>,
   pub(crate) signature: Option<Local<'s, Signature>>,
   pub(crate) length: i32,
@@ -1260,6 +1254,13 @@ impl<'s, T> FunctionBuilder<'s, T> {
 
   #[inline(always)]
   pub fn new_raw(callback: FunctionCallback) -> Self {
+    Self::new_raw_optional(Some(callback))
+  }
+
+  /// Create a new FunctionBuilder, optionally without a callback. V8 only
+  /// accepts a missing callback when building a `FunctionTemplate`.
+  #[inline(always)]
+  pub(crate) fn new_raw_optional(callback: Option<FunctionCallback>) -> Self {
     Self {
       callback,
       data: None,
@@ -1314,7 +1315,7 @@ impl<'s> FunctionBuilder<'s, Function> {
       scope.cast_local(|sd| {
         v8__Function__New(
           sd.get_current_context(),
-          self.callback,
+          self.callback.unwrap(),
           self.data.map_or_else(null, |p| &*p),
           self.length,
           self.constructor_behavior,

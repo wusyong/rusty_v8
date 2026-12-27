@@ -15,10 +15,9 @@ bool ProtocolTypeTraits<std::string>::Deserialize(DeserializerState* state,
     return true;
   }
   if (state->tokenizer()->TokenTag() == cbor::CBORTokenTag::STRING16) {
-    span<uint8_t> utf16le = state->tokenizer()->GetString16WireRep();
-    *value = deno_inspector::protocol::StringUtil::fromUTF16LE(
-        reinterpret_cast<const uint16_t*>(utf16le.data()),
-        utf16le.size() / sizeof(uint16_t));
+    span<uint16_t> utf16 = state->tokenizer()->GetString16View();
+    *value = deno_inspector::protocol::StringUtil::fromUTF16LE(utf16.data(),
+                                                               utf16.size());
     return true;
   }
   return false;

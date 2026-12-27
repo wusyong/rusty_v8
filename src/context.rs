@@ -19,6 +19,13 @@ use std::ptr::NonNull;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 
+/// Callback for getting high resolution timestamps in Temporal, as a number of
+/// nanoseconds since the Unix epoch.
+///
+/// See [`Context::set_temporal_host_system_utc_epoch_nanoseconds_callback`].
+pub type TemporalHostSystemUTCEpochNanosecondsCallback =
+  unsafe extern "C" fn(context: Local<Context>) -> i64;
+
 unsafe extern "C" {
   fn v8__Context__New(
     isolate: *mut RealIsolate,
@@ -32,7 +39,6 @@ unsafe extern "C" {
   fn v8__Isolate__GetCurrentContext(
     isolate: *mut RealIsolate,
   ) -> *const Context;
-  // machopo: `Context::detach_global`.
   fn v8__Context__DetachGlobal(this: *const Context);
   // machopo: `Context::new_remote`.
   fn v8__Context__NewRemoteContext(
@@ -42,15 +48,21 @@ unsafe extern "C" {
   ) -> *const Object;
   fn v8__Context__GetExtrasBindingObject(this: *const Context)
   -> *const Object;
+  fn v8__Context__SetTemporalHostSystemUTCEpochNanosecondsCallback(
+    this: *const Context,
+    callback: TemporalHostSystemUTCEpochNanosecondsCallback,
+  );
   fn v8__Context__GetNumberOfEmbedderDataFields(this: *const Context) -> u32;
   fn v8__Context__GetAlignedPointerFromEmbedderData(
     this: *const Context,
     index: int,
+    tag: u16,
   ) -> *mut c_void;
   fn v8__Context__SetAlignedPointerInEmbedderData(
     this: *const Context,
     index: int,
     value: *mut c_void,
+    tag: u16,
   );
   fn v8__Context__GetEmbedderData(
     this: *const Context,
@@ -110,12 +122,30 @@ impl Context {
   const ANNEX_SLOT: int = 1;
   const INTERNAL_SLOT_COUNT: int = 2;
 
+  /// The tag used by the untagged embedder data accessors, matching V8's
+  /// `kEmbedderDataTypeTagDefault`.
+  ///
+  /// [`set_aligned_pointer_in_embedder_data_with_tag`]:
+  ///     Context::set_aligned_pointer_in_embedder_data_with_tag
+  pub const EMBEDDER_DATA_TAG_DEFAULT: u16 = 0;
+
+  /// The number of distinct embedder data tags V8 supports, matching V8's
+  /// `V8_EMBEDDER_DATA_TAG_COUNT`. Valid tags are
+  /// `0..EMBEDDER_DATA_TAG_COUNT`; V8 aborts on anything larger, so the
+  /// tagged accessors panic instead. A `static_assert` in `binding.cc` keeps
+  /// this in sync with V8.
+  pub const EMBEDDER_DATA_TAG_COUNT: u16 = 15;
+
   /// Creates a new context.
   #[inline(always)]
   pub fn new<'s>(
     scope: &PinScope<'s, '_, ()>,
     options: ContextOptions,
   ) -> Local<'s, Context> {
+    // A null queue selects the isolate's default queue.
+    if let Some(queue) = options.microtask_queue.and_then(NonNull::new) {
+      unsafe { queue.as_ref() }.assert_belongs_to(scope);
+    }
     unsafe {
       scope.cast_local(|sd| {
         v8__Context__New(
@@ -228,11 +258,23 @@ impl Context {
     }
   }
 
-  /// machopo: Detaches the global proxy from this context (V8's
-  /// `Context::DetachGlobal`): the context's global object is no longer
-  /// reachable through it, and a new context can be made with it
-  /// (`ContextOptions::global_object`), keeping the proxy's identity (a
-  /// browser's window proxy across navigations).
+  /// Detaches this context's global proxy so the global object can be reused
+  /// to create a new context through [`ContextOptions::global_object`]. The new
+  /// context must use the same global template as this context. Calling this
+  /// method more than once has no additional effect.
+  ///
+  /// Detaching resets the context's security token to its default unique state,
+  /// revoking cross-context access previously granted through a shared token.
+  ///
+  /// This also disassociates the context from its microtask queue. Pending
+  /// microtasks associated with this context will not run.
+  ///
+  /// A reference previously returned by [`Self::get_microtask_queue`] does not
+  /// keep the queue alive. With the default `v8_cppgc_microtask_queue=true`,
+  /// detaching removes this context's contribution to keeping the queue alive
+  /// after its [`crate::MicrotaskQueueHandle`] has been dropped. The handle or
+  /// another associated context must keep the queue alive while using any such
+  /// reference.
   #[inline(always)]
   pub fn detach_global(&self) {
     unsafe { v8__Context__DetachGlobal(self) }
@@ -243,6 +285,13 @@ impl Context {
   /// Returns `None` if the context has no microtask queue, which is the case
   /// after its global object has been detached — detaching clears the native
   /// context's microtask queue pointer.
+  ///
+  /// The returned reference does not own or root the queue. If the context is
+  /// later detached with the default `v8_cppgc_microtask_queue=true`, the
+  /// context no longer keeps the queue alive after its
+  /// [`crate::MicrotaskQueueHandle`] has been dropped. Do not use a reference
+  /// obtained before detachment unless the handle or another associated
+  /// context still keeps the queue alive.
   #[inline(always)]
   pub fn get_microtask_queue(&self) -> Option<&MicrotaskQueue> {
     let queue = unsafe { v8__Context__GetMicrotaskQueue(self) };
@@ -263,6 +312,10 @@ impl Context {
       self.get_microtask_queue().is_some(),
       "cannot set a microtask queue on a context whose global object has been detached"
     );
+    if let Some(isolate) = crate::scope::scope_owner::current() {
+      let isolate = unsafe { crate::Isolate::from_non_null(isolate) };
+      microtask_queue.assert_belongs_to(&isolate);
+    }
     unsafe {
       v8__Context__SetMicrotaskQueue(self, microtask_queue);
     }
@@ -281,9 +334,21 @@ impl Context {
       unsafe { v8__Context__GetNumberOfEmbedderDataFields(self) } as int;
     if num_data_fields > Self::ANNEX_SLOT {
       let annex_ptr = unsafe {
-        v8__Context__GetAlignedPointerFromEmbedderData(self, Self::ANNEX_SLOT)
+        v8__Context__GetAlignedPointerFromEmbedderData(
+          self,
+          Self::ANNEX_SLOT,
+          Self::EMBEDDER_DATA_TAG_DEFAULT,
+        )
       } as *mut ContextAnnex;
-      if !annex_ptr.is_null() {
+      // machopo: which annex is said in V8's heap, by a handle of an entry of
+      // its table of pointers. With V8's sandbox, whoever broke V8 may write
+      // another context's there, and keep the entry past that context and
+      // its annex: only one that is alive is taken.
+      let alive = || {
+        let annexes = isolate.get_context_annexes().borrow();
+        annexes.contains(&annex_ptr.addr())
+      };
+      if !annex_ptr.is_null() && alive() {
         // SAFETY: This reference doesn't outlive the Context, so it can't outlive
         // the annex itself. Also, any mutations or accesses to the annex after
         // its creation require a mutable reference to the context's isolate, but
@@ -303,11 +368,14 @@ impl Context {
       self_weak: Weak::empty(&mut isolate),
     });
     let annex_ptr = Box::into_raw(annex);
+    let annexes = isolate.get_context_annexes().clone();
+    annexes.borrow_mut().insert(annex_ptr.addr());
     unsafe {
       v8__Context__SetAlignedPointerInEmbedderData(
         self,
         Self::ANNEX_SLOT,
         annex_ptr as *mut _,
+        Self::EMBEDDER_DATA_TAG_DEFAULT,
       );
     };
     assert!(
@@ -334,6 +402,7 @@ impl Context {
           // context's finalizer, we know there are no living references to
           // the annex. And since the finalizer is only called once, the annex
           // can't have been dropped before.
+          annexes.borrow_mut().remove(&annex_ptr.addr());
           let _ = unsafe { Box::from_raw(annex_ptr) };
         }),
       )
@@ -414,18 +483,25 @@ impl Context {
   pub fn clear_all_slots(&self) {
     if let Some(annex_mut) = self.get_annex_mut(false) {
       let annex_ptr = annex_mut as *mut ContextAnnex;
+      let isolate = unsafe {
+        crate::isolate::Isolate::from_raw_ptr(v8__Isolate__GetCurrent())
+      };
+      let annexes = isolate.get_context_annexes();
+      annexes.borrow_mut().remove(&annex_ptr.addr());
       let _ = unsafe { Box::from_raw(annex_ptr) };
       unsafe {
         v8__Context__SetAlignedPointerInEmbedderData(
           self,
           Self::ANNEX_SLOT,
           null_mut(),
+          Self::EMBEDDER_DATA_TAG_DEFAULT,
         );
       };
     }
   }
 
-  /// Sets the embedder data with the given index, growing the data as needed.
+  /// Sets the embedder data with the given index (machopo: 0 to 2: V8 has a
+  /// fixed number, `v8_embedder_data_array_size`, and no longer grows it).
   ///
   /// Note that index 0 currently has a special meaning for Chrome's debugger.
   #[inline(always)]
@@ -457,12 +533,78 @@ impl Context {
     }
   }
 
+  /// Sets a 2-byte-aligned native pointer in the embedder data with the given
+  /// index (0 to 2, as for [`Self::set_embedder_data`]).
+  ///
+  /// This is equivalent to calling
+  /// [`set_aligned_pointer_in_embedder_data_with_tag`] with the default tag.
+  ///
+  /// # Safety
+  /// The pointer must be 2-byte aligned.
+  ///
+  /// [`set_aligned_pointer_in_embedder_data_with_tag`]:
+  ///     Context::set_aligned_pointer_in_embedder_data_with_tag
   #[inline(always)]
   pub unsafe fn set_aligned_pointer_in_embedder_data(
     &self,
     slot: i32,
     data: *mut c_void,
   ) {
+    unsafe {
+      self.set_aligned_pointer_in_embedder_data_with_tag(
+        slot,
+        data,
+        Self::EMBEDDER_DATA_TAG_DEFAULT,
+      );
+    }
+  }
+
+  #[inline(always)]
+  fn assert_valid_embedder_data_tag(tag: u16) {
+    assert!(
+      tag < Self::EMBEDDER_DATA_TAG_COUNT,
+      "embedder data tag {tag} is out of range; must be less than {}",
+      Self::EMBEDDER_DATA_TAG_COUNT
+    );
+  }
+
+  /// Sets a 2-byte-aligned native pointer in the embedder data with the given
+  /// index (as above). The `tag` distinguishes pointers of
+  /// different types stored in embedder data; the same tag must be passed to
+  /// [`get_aligned_pointer_from_embedder_data_with_tag`] when reading the
+  /// value back.
+  ///
+  /// Reading a slot with a tag other than the one it was written with does not
+  /// report an error, and what it does return depends on the build: with the
+  /// V8 sandbox enabled the mismatch is detected and the read returns null,
+  /// while with the sandbox disabled the tag is ignored entirely and the
+  /// stored pointer is returned regardless. Neither is a substitute for the
+  /// caller keeping the tags of a slot consistent.
+  ///
+  /// Use [`EMBEDDER_DATA_TAG_DEFAULT`] when no distinction between pointer
+  /// types is needed.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`]. V8 aborts
+  /// the process for out-of-range tags, so this is checked here instead.
+  ///
+  /// # Safety
+  /// The pointer must be 2-byte aligned.
+  ///
+  /// [`get_aligned_pointer_from_embedder_data_with_tag`]:
+  ///     Context::get_aligned_pointer_from_embedder_data_with_tag
+  /// [`EMBEDDER_DATA_TAG_DEFAULT`]: Context::EMBEDDER_DATA_TAG_DEFAULT
+  /// [`EMBEDDER_DATA_TAG_COUNT`]: Context::EMBEDDER_DATA_TAG_COUNT
+  #[inline(always)]
+  pub unsafe fn set_aligned_pointer_in_embedder_data_with_tag(
+    &self,
+    slot: i32,
+    data: *mut c_void,
+    tag: u16,
+  ) {
+    Self::assert_valid_embedder_data_tag(tag);
+
     // Initialize the annex when slot count > INTERNAL_SLOT_COUNT.
     self.get_annex_mut(true);
 
@@ -471,19 +613,58 @@ impl Context {
         self,
         slot + Self::INTERNAL_SLOT_COUNT,
         data,
+        tag,
       );
     }
   }
 
+  /// Gets a 2-byte-aligned native pointer from the embedder data with the
+  /// given index, which must have been set by a previous call to
+  /// [`set_aligned_pointer_in_embedder_data`] with the same index.
+  ///
+  /// [`set_aligned_pointer_in_embedder_data`]:
+  ///     Context::set_aligned_pointer_in_embedder_data
   #[inline(always)]
   pub fn get_aligned_pointer_from_embedder_data(
     &self,
     slot: i32,
   ) -> *mut c_void {
+    self.get_aligned_pointer_from_embedder_data_with_tag(
+      slot,
+      Self::EMBEDDER_DATA_TAG_DEFAULT,
+    )
+  }
+
+  /// Gets a 2-byte-aligned native pointer from the embedder data with the
+  /// given index, which must have been set by a previous call to
+  /// [`set_aligned_pointer_in_embedder_data_with_tag`] with the same index
+  /// and the same `tag`.
+  ///
+  /// If the tag does not match the one the slot was written with, this returns
+  /// null when the V8 sandbox is enabled and the stored pointer when it is
+  /// not; see [`set_aligned_pointer_in_embedder_data_with_tag`]. Do not
+  /// dereference the result unless the tags match.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`].
+  ///
+  /// [`set_aligned_pointer_in_embedder_data_with_tag`]:
+  ///     Context::set_aligned_pointer_in_embedder_data_with_tag
+  /// [`EMBEDDER_DATA_TAG_COUNT`]: Context::EMBEDDER_DATA_TAG_COUNT
+  #[inline(always)]
+  pub fn get_aligned_pointer_from_embedder_data_with_tag(
+    &self,
+    slot: i32,
+    tag: u16,
+  ) -> *mut c_void {
+    Self::assert_valid_embedder_data_tag(tag);
+
     unsafe {
       v8__Context__GetAlignedPointerFromEmbedderData(
         self,
         slot + Self::INTERNAL_SLOT_COUNT,
+        tag,
       )
     }
   }
@@ -496,6 +677,10 @@ impl Context {
     context_snapshot_index: usize,
     options: ContextOptions,
   ) -> Option<Local<'s, Context>> {
+    // A null queue selects the isolate's default queue.
+    if let Some(queue) = options.microtask_queue.and_then(NonNull::new) {
+      unsafe { queue.as_ref() }.assert_belongs_to(scope);
+    }
     unsafe {
       scope.cast_local(|sd| {
         v8__Context__FromSnapshot(
@@ -521,6 +706,22 @@ impl Context {
   pub fn set_security_token(&self, token: Local<Value>) {
     unsafe {
       v8__Context__SetSecurityToken(self, &*token);
+    }
+  }
+
+  /// Sets the callback used to obtain high resolution timestamps in Temporal.
+  ///
+  /// The callback is invoked with this context and returns the current time as
+  /// a number of nanoseconds since the Unix epoch.
+  #[inline(always)]
+  pub fn set_temporal_host_system_utc_epoch_nanoseconds_callback(
+    &self,
+    callback: TemporalHostSystemUTCEpochNanosecondsCallback,
+  ) {
+    unsafe {
+      v8__Context__SetTemporalHostSystemUTCEpochNanosecondsCallback(
+        self, callback,
+      );
     }
   }
 

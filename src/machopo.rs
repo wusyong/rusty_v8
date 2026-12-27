@@ -39,6 +39,31 @@ use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 
+// V8's layout, from its headers (`machopo_layout.h`): what is read in place.
+use crate::binding::{
+  v8__machopo__kCageAlignment as CAGE_ALIGNMENT,
+  v8__machopo__kCppHeapPointerIndexShift as INDEX_SHIFT,
+  v8__machopo__kCppHeapPointerPayloadShift as PAYLOAD_SHIFT,
+  v8__machopo__kCppHeapPointerTagShift as TAG_SHIFT,
+  v8__machopo__kFirstJSApiObjectType as FIRST_JS_API_OBJECT_TYPE,
+  v8__machopo__kFirstNonstringType as FIRST_NONSTRING_TYPE,
+  v8__machopo__kHashNotComputedMask as HASH_NOT_COMPUTED,
+  v8__machopo__kHeapObjectTag as HEAP_OBJECT_TAG,
+  v8__machopo__kIsNotInternalizedMask as NOT_INTERNALIZED,
+  v8__machopo__kIsolateCppHeapPointerTableOffset as CPP_HEAP_POINTER_TABLE_OFFSET,
+  v8__machopo__kJSObjectHeaderSize as JS_OBJECT_HEADER_SIZE,
+  v8__machopo__kJSSpecialApiObjectType as JS_SPECIAL_API_OBJECT_TYPE,
+  v8__machopo__kLastJSApiObjectType as LAST_JS_API_OBJECT_TYPE,
+  v8__machopo__kMapInstanceTypeOffset as MAP_INSTANCE_TYPE_OFFSET,
+  v8__machopo__kNameHashOffset as NAME_HASH_OFFSET,
+  v8__machopo__kSeqOneByteStringTag as SEQ_ONE_BYTE_STRING,
+  v8__machopo__kSmiShift as SMI_SHIFT,
+  v8__machopo__kStringHeaderSize as STRING_HEADER_SIZE,
+  v8__machopo__kStringLengthOffset as STRING_LENGTH_OFFSET,
+  v8__machopo__kStringRepresentationAndEncodingMask as STRING_REPRESENTATION_AND_ENCODING,
+  v8__machopo__kStringRepresentationMask as STRING_REPRESENTATION,
+  v8__machopo__kThinStringTag as THIN_STRING,
+};
 use crate::cppgc::{Heap, TracedSlot};
 use crate::isolate::RealIsolate;
 use crate::support::Opaque;
@@ -143,7 +168,6 @@ unsafe extern "C" {
   ) -> *mut c_void;
   fn v8__machopo__JobHandle__NotifyConcurrencyIncrease(handle: *mut c_void);
   fn v8__machopo__JobHandle__Cancel(handle: *mut c_void);
-  fn v8__machopo__JobHandle__CancelAndDetach(handle: *mut c_void);
   fn v8__machopo__JobDelegate__ShouldYield(delegate: *mut JobDelegate) -> bool;
   fn v8__machopo__JobDelegate__NotifyConcurrencyIncrease(
     delegate: *mut JobDelegate,
@@ -188,10 +212,6 @@ unsafe extern "C" {
     to: *mut RawGraphNode,
     name: *const c_char,
     weak: bool,
-  );
-  fn v8__EmbedderGraph__AddNativeSize(
-    graph: *mut RawEmbedderGraph,
-    size: usize,
   );
 }
 
@@ -578,13 +598,17 @@ unsafe fn object_of(
 /// wrapper wrapping nothing yet, or another tag's object, gives `None`.
 /// Debug builds check it against the glue's.
 ///
+/// It holds with V8's sandbox, where whoever wrote over V8's heap chose what
+/// is read here as the handle: any 32 bits are an index in the table (V8
+/// asserts it holds them all), which is outside the sandbox, and an entry
+/// with the tag is an object of that tag's, alive (V8 marks both at once, and
+/// takes the entries it didn't mark away in the same pause). So it may be
+/// another object than the receiver's, of the type asked for, or `None`.
+///
 /// # Safety
 ///
 /// `wrapper` is a receiver that a callback's `Signature` checked (or an
-/// interceptor's holder, an object of its template's), in a V8 without its
-/// sandbox (with it, an object's fields are no witness to what it is:
-/// there is no such function then, so its callers don't build).
-#[cfg(not(feature = "v8_enable_sandbox"))]
+/// interceptor's holder, an object of its template's).
 #[inline(always)]
 pub unsafe fn unwrap_receiver(
   isolate: &mut Isolate,
@@ -602,39 +626,6 @@ pub unsafe fn unwrap_receiver(
   object
 }
 
-/// machopo: where the isolate keeps its `CppHeapPointerTable`'s base
-/// (`Internals::kIsolateCppHeapPointerTableOffset`, `include/v8-internal.h`):
-/// past the embedder data slots (`kNumIsolateDataSlots`, 4), the external
-/// pointer table (`kExternalEntityTableSize`: 4 pointers and 4 `uint32_t`s)
-/// and the shared one's address. A V8 update must check it against that
-/// header.
-#[cfg(target_pointer_width = "64")]
-const CPP_HEAP_POINTER_TABLE_OFFSET: usize =
-  crate::isolate::EMBEDDER_DATA_OFFSET + 4 * 8 + (4 * 8 + 4 * 4) + 8;
-/// A JS object's header (`Internals::kJSObjectHeaderSize`: 3 tagged words,
-/// compressed): an API wrapper's `CppHeapPointerHandle` follows it.
-const JS_OBJECT_HEADER_SIZE: usize = 3 * 4;
-/// A tagged heap object pointer's tag (`kHeapObjectTag`).
-const HEAP_OBJECT_TAG: usize = 1;
-/// A handle's index's shift (`kExternalPointerIndexShift`, desktop
-/// platforms').
-const INDEX_SHIFT: u32 = 6;
-/// An entry's tag's and payload's shifts (`kCppHeapPointerTagShift`,
-/// `kCppHeapPointerPayloadShift`).
-const TAG_SHIFT: u32 = 1;
-const PAYLOAD_SHIFT: u32 = 16;
-/// A map's instance type's offset (`Internals::kMapInstanceTypeOffset`),
-/// and the API wrappers' types, which hold a `CppHeapPointerHandle` after
-/// their header (`Internals::kJSSpecialApiObjectType`,
-/// `kFirstJSApiObjectType`, `kLastJSApiObjectType`).
-const MAP_INSTANCE_TYPE_OFFSET: usize = 4 + 4;
-const JS_SPECIAL_API_OBJECT_TYPE: u16 = 0x410;
-const FIRST_JS_API_OBJECT_TYPE: u16 = 0x422;
-const LAST_JS_API_OBJECT_TYPE: u16 = 0x80a;
-/// The pointer compression cage's alignment (`kPtrComprCageBaseAlignment`):
-/// a heap object's address rounded down to it is its cage's base.
-const CAGE_ALIGNMENT: usize = 1 << 32;
-
 /// machopo: `string`'s characters if it is a sequential one-byte string, or a
 /// thin one (an internalized string's forward) to one, read in place as
 /// V8's header reads a string's fields (`Internals::kStringResourceOffset`
@@ -643,15 +634,19 @@ const CAGE_ALIGNMENT: usize = 1 << 32;
 /// representation (cons, sliced, external, two-byte), which V8's
 /// `ValueView` reads. Debug builds check it against `ValueView`'s.
 ///
+/// A pointer, not a slice: with V8's sandbox, whoever broke V8 may write them
+/// at any time, from another thread too, so they are to be copied, each read
+/// once, and only the copy looked at.
+///
 /// # Safety
 ///
-/// `string` is `isolate`'s, and no GC runs while the slice lives: a GC may
-/// move the string (or free a thin string's forward).
+/// `string` is `isolate`'s. The characters are there while no GC runs: a GC
+/// may move the string (or free a thin string's forward).
 #[inline(always)]
-pub unsafe fn one_byte_chars<'s>(
+pub unsafe fn one_byte_chars(
   isolate: &Isolate,
-  string: &'s crate::String,
-) -> Option<&'s [u8]> {
+  string: &crate::String,
+) -> Option<*const [u8]> {
   // SAFETY: as `unwrap_inline`'s: a handle's location holds its string's
   // tagged address, whose map (compressed, in its cage) holds its instance
   // type; a string's length follows its map and hash, a sequential one's
@@ -674,7 +669,7 @@ pub unsafe fn one_byte_chars<'s>(
         SEQ_ONE_BYTE_STRING => {
           let length =
             (field(object, STRING_LENGTH_OFFSET) as *const u32).read();
-          break Some(std::slice::from_raw_parts(
+          break Some(std::ptr::slice_from_raw_parts(
             field(object, STRING_HEADER_SIZE) as *const u8,
             length as usize,
           ));
@@ -694,7 +689,10 @@ pub unsafe fn one_byte_chars<'s>(
     // SAFETY: as the caller promises, `string` is `isolate`'s and alive.
     let view = unsafe { crate::ValueView::new_from_ref(isolate, string) };
     match view.data() {
-      crate::ValueViewData::OneByte(bytes) => assert_eq!(chars, bytes),
+      // Where they are, not what: they may be written meanwhile.
+      crate::ValueViewData::OneByte(bytes) => {
+        assert!(chars.is_empty() || std::ptr::eq(chars, bytes))
+      }
       crate::ValueViewData::TwoByte(_) => {
         panic!("a one-byte string read as two-byte")
       }
@@ -705,21 +703,43 @@ pub unsafe fn one_byte_chars<'s>(
   chars
 }
 
-/// machopo: a string's fields (`include/v8-internal.h`, `src/objects/string.h`,
-/// `src/objects/instance-type.h`): its length after the map and the hash
-/// (pointer compression's 4-byte map), its header's size (a sequential
-/// string's characters, a thin string's forward, follow it), the first
-/// instance type past the strings' (`Internals::kFirstNonstringType`),
-/// and the representation and encoding bits of a string's instance type
-/// (`kStringRepresentationMask`, `kStringEncodingMask`).
-const STRING_LENGTH_OFFSET: usize = 4 + 4;
-const STRING_HEADER_SIZE: usize = 4 + 4 + 4;
-const FIRST_NONSTRING_TYPE: u16 = 0x80;
-const STRING_REPRESENTATION: u16 = 0x07;
-const STRING_REPRESENTATION_AND_ENCODING: u16 = 0x0f;
-/// `kSeqStringTag | kOneByteStringTag`, `kThinStringTag`.
-const SEQ_ONE_BYTE_STRING: u16 = 0x08;
-const THIN_STRING: u16 = 0x05;
+/// machopo: a copy of `from`, characters in V8's heap, each read once, in
+/// words: volatile, as the compiler may otherwise read `from` again in place
+/// of the copy, and find something else there (`one_byte_chars`).
+pub(crate) fn copy_out<T: Character>(from: &[T]) -> Vec<T> {
+  /// A word read at any address.
+  #[repr(C, packed)]
+  struct Unaligned(u64);
+  const WORD: usize = size_of::<u64>();
+  let per_word = WORD / size_of::<T>();
+  let words = from.len() / per_word;
+  let mut copy = Vec::<T>::with_capacity(from.len());
+  // SAFETY: every read lies in `from` and every write in the capacity, all
+  // of it written then; a word's bytes are characters, of which any is valid.
+  unsafe {
+    let to = copy.as_mut_ptr();
+    for index in 0..words {
+      let word = from
+        .as_ptr()
+        .cast::<Unaligned>()
+        .add(index)
+        .read_volatile()
+        .0;
+      to.cast::<u64>().add(index).write_unaligned(word);
+    }
+    for index in words * per_word..from.len() {
+      to.add(index)
+        .write(from.as_ptr().add(index).read_volatile());
+    }
+    copy.set_len(from.len());
+  }
+  copy
+}
+
+/// A V8 string's character: any bits are one.
+pub(crate) trait Character: Copy {}
+impl Character for u8 {}
+impl Character for u16 {}
 
 /// machopo: `value` as a string if it is one, told as V8's header tells
 /// (`Value::IsString`, inline there: a heap object whose map's instance
@@ -759,9 +779,6 @@ pub fn as_string<'s>(
 /// `src/objects/instance-type.h`). Read in place, with no call into V8.
 #[inline(always)]
 pub fn internalized_hash(string: Local<'_, crate::String>) -> Option<u32> {
-  const NAME_HASH_OFFSET: usize = 4;
-  const NOT_INTERNALIZED: u16 = 1 << 5;
-  const HASH_NOT_COMPUTED: u32 = 1;
   // SAFETY: as `as_string`'s: a handle's location holds its value's tagged
   // address, a string's (a heap object's), whose map holds its instance
   // type and whose second word is its hash field.
@@ -798,7 +815,7 @@ pub fn as_smi(value: Local<'_, Value>) -> Option<i32> {
   // compression, where `kSmiValueSize` is 31).
   let smi = unsafe {
     let tagged = *(&*value as *const Value).cast::<usize>();
-    (tagged & HEAP_OBJECT_TAG == 0).then(|| (tagged as u32 as i32) >> 1)
+    (tagged & HEAP_OBJECT_TAG == 0).then(|| (tagged as u32 as i32) >> SMI_SHIFT)
   };
   debug_assert_eq!(smi, {
     let int32: Option<Local<'_, crate::Int32>> = value
@@ -955,14 +972,16 @@ impl Drop for TracedMarker {
 pub struct RootHandle(Opaque);
 
 impl RootHandle {
-  /// Resets `slot` if it refers to what this does: whether it did.
+  /// Resets `slot` if it is the reference this is, V8's node of it the
+  /// same: whether it is.
   ///
   /// # Safety
   ///
   /// On the heap's thread, the slot's writer's; or in V8's parallel reset
   /// of this handle (`RootsHandler::try_reset_root`), on any of its
-  /// threads: the slot is then the one this refers to, whose node V8 lets
-  /// the thread free (each thread frees in the blocks it processes).
+  /// threads: a slot reset is then this handle's, whose node V8 lets the
+  /// thread free (each thread frees in the blocks it processes). Another
+  /// slot is only read, and may be reset meanwhile by its own's thread.
   pub unsafe fn reset_if_same<T>(&self, slot: &TracedSlot<T>) -> bool {
     // SAFETY: as the caller promises; `self` is V8's, alive for the call.
     unsafe { v8__machopo__TracedReference__ResetIfSame(slot.raw(), self) }
@@ -1133,15 +1152,6 @@ impl JobHandle {
   /// this returns once every run has.
   pub fn cancel(self) {
     drop(self);
-  }
-
-  /// Stops the job without waiting for its runs, which go on until they
-  /// see `should_yield`.
-  pub fn cancel_and_detach(self) {
-    let handle = self.0;
-    std::mem::forget(self);
-    // SAFETY: the handle, deleted once (forgotten above).
-    unsafe { v8__machopo__JobHandle__CancelAndDetach(handle.as_ptr()) };
   }
 }
 
@@ -1334,12 +1344,6 @@ impl<'g> EmbedderGraph<'g> {
     self.edge(from, to, name, true);
   }
 
-  /// Bytes the graph holds with no node of their own (`AddNativeSize`).
-  pub fn add_native_size(&mut self, size: usize) {
-    // SAFETY: the graph, during its build.
-    unsafe { v8__EmbedderGraph__AddNativeSize(self.raw.as_ptr(), size) };
-  }
-
   fn edge(
     &mut self,
     from: GraphNode<'g>,
@@ -1448,4 +1452,85 @@ impl Drop for EmbedderGraphRegistration {
       (self.drop_builder)(self.builder);
     }
   }
+}
+
+/// machopo: what gives V8 the memory it needs in its sandbox
+/// (`v8::Allocator`): every `ArrayBuffer`'s bytes, and a few arrays of V8's
+/// own. V8's default is one lock for the process, held while it zeroes.
+#[cfg(feature = "v8_enable_sandbox")]
+#[repr(C)]
+pub struct InSandboxAllocator {
+  /// So many bytes, zeros if the second says so; null when there are none.
+  pub allocate: extern "C" fn(length: usize, zeroed: bool) -> *mut c_void,
+  /// Takes back what `allocate` gave, or null. V8 keeps a few of them in its
+  /// heap, so with its sandbox's assumptions it may be any address.
+  pub free: extern "C" fn(data: *mut c_void),
+  /// Called when `allocate` gave null and V8 can't go on without.
+  pub out_of_memory: extern "C" fn() -> !,
+}
+
+#[cfg(feature = "v8_enable_sandbox")]
+unsafe extern "C" {
+  fn v8__machopo__SetInSandboxAllocator(fns: InSandboxAllocator);
+  fn v8__machopo__ReserveSandboxPages(size: usize, alignment: usize) -> usize;
+  fn v8__machopo__CommitSandboxPages(at: usize, size: usize) -> bool;
+  fn v8__machopo__DecommitSandboxPages(at: usize, size: usize) -> bool;
+}
+
+/// machopo: has V8 take its memory in its sandbox from `allocator`, every
+/// `ArrayBuffer`'s too (`V8::SetInSandboxAllocator`).
+///
+/// # Safety
+///
+/// V8 is initialized, and no isolate was made yet. `allocate` gives memory in
+/// the sandbox (`reserve_sandbox_pages`), aligned to 16 bytes at least, that
+/// can be read and written and is nothing else's until `free` has it. V8 calls
+/// all three on any thread, for as long as the process runs.
+#[cfg(feature = "v8_enable_sandbox")]
+pub unsafe fn set_in_sandbox_allocator(allocator: InSandboxAllocator) {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__SetInSandboxAllocator(allocator) }
+}
+
+/// machopo: reserves `size` bytes of addresses in V8's sandbox, for as long as
+/// the process runs, that can't be read nor written until they are committed.
+/// Both are multiples of 64 KiB, `alignment` a power of two; V8 is initialized.
+/// `None` when the sandbox has no such room.
+#[cfg(feature = "v8_enable_sandbox")]
+pub fn reserve_sandbox_pages(
+  size: usize,
+  alignment: usize,
+) -> Option<NonNull<c_void>> {
+  assert!(size > 0 && size.is_multiple_of(1 << 16));
+  assert!(alignment.is_power_of_two() && alignment >= 1 << 16);
+  // SAFETY: V8's sandbox checks that it is initialized itself.
+  let at = unsafe { v8__machopo__ReserveSandboxPages(size, alignment) };
+  NonNull::new(at as *mut c_void)
+}
+
+/// machopo: makes reserved pages memory, zeros when they were not; `false`
+/// when the system has none.
+///
+/// # Safety
+///
+/// `at` and `size` are whole 64 KiB pages in what `reserve_sandbox_pages`
+/// gave.
+#[cfg(feature = "v8_enable_sandbox")]
+#[must_use]
+pub unsafe fn commit_sandbox_pages(at: NonNull<c_void>, size: usize) -> bool {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__CommitSandboxPages(at.addr().get(), size) }
+}
+
+/// machopo: gives committed pages' memory back to the system; they stay
+/// reserved. `false` when it can't: they are as they were.
+///
+/// # Safety
+///
+/// As `commit_sandbox_pages`, and nothing uses the memory anymore.
+#[cfg(feature = "v8_enable_sandbox")]
+#[must_use]
+pub unsafe fn decommit_sandbox_pages(at: NonNull<c_void>, size: usize) -> bool {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__DecommitSandboxPages(at.addr().get(), size) }
 }

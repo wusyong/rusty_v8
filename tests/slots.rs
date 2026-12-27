@@ -267,6 +267,38 @@ fn context_slots() {
   assert!(context.remove_slot::<TestState>().is_none());
 }
 
+// machopo: which annex is a context's is said in V8's heap, which whoever
+// broke V8 may write (V8's sandbox): one that isn't there anymore is none.
+#[test]
+fn context_slots_of_an_annex_gone() {
+  setup();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let other = v8::Context::new(scope, Default::default());
+  context.set_slot(Rc::new(TestState(1)));
+  other.set_slot(Rc::new(TestState(2)));
+  // The annex's slot, before those `set_aligned_pointer...` counts from.
+  const ANNEX: i32 = -1;
+  let tag = v8::Context::EMBEDDER_DATA_TAG_DEFAULT;
+  let annex = other.get_aligned_pointer_from_embedder_data_with_tag(ANNEX, tag);
+  assert!(!annex.is_null());
+  let point = |to| unsafe {
+    context.set_aligned_pointer_in_embedder_data_with_tag(ANNEX, to, tag);
+  };
+
+  // Another context's: an annex, if not this one's.
+  point(annex);
+  assert_eq!(context.get_slot::<TestState>().unwrap().0, 2);
+  // Gone, the entry still there.
+  other.clear_all_slots();
+  assert!(context.get_slot::<TestState>().is_none());
+  assert!(context.remove_slot::<TestState>().is_none());
+  // Never one.
+  point(std::ptr::without_provenance_mut(0x1000));
+  assert!(context.get_slot::<TestState>().is_none());
+}
+
 #[test]
 fn dropped_context_slots() {
   // Test that context slots are dropped when the context is GC'd.

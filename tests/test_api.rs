@@ -635,6 +635,128 @@ fn test_string() {
 }
 
 #[test]
+fn string_write_v2_clamps_offset_and_null() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let s = v8::String::new_from_one_byte(
+    scope,
+    b"ABCDEFGHIJKLMNOP",
+    v8::NewStringType::Normal,
+  )
+  .unwrap();
+
+  // #2100: offset must shrink the copy. A buffer the size of the whole
+  // string keeps the unread tail intact.
+  let mut buf = [0x5A5Au16; 16];
+  s.write_v2(scope, 8, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(String::from_utf16(&buf[..8]).unwrap(), "IJKLMNOP");
+  assert!(buf[8..].iter().all(|&unit| unit == 0x5A5A));
+
+  let mut one = [0x77u8; 16];
+  s.write_one_byte_v2(scope, 8, &mut one, v8::WriteFlags::empty());
+  assert_eq!(&one[..8], b"IJKLMNOP");
+  assert!(one[8..].iter().all(|&unit| unit == 0x77));
+
+  // Offset past the end copies nothing. With kNullTerminate the clamped
+  // empty range still stores its NUL in the first slot.
+  let mut buf = [0x5A5Au16; 4];
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::empty());
+  assert!(buf.iter().all(|&unit| unit == 0x5A5A));
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(buf[0], 0);
+  assert!(buf[1..].iter().all(|&unit| unit == 0x5A5A));
+
+  // Spare room after the string is not consumed by the reserved NUL.
+  let hello = v8::String::new(scope, "hello").unwrap();
+  let mut buf = [0x5A5Au16; 8];
+  hello.write_v2(scope, 0, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(String::from_utf16(&buf[..5]).unwrap(), "hello");
+  assert_eq!(buf[5], 0);
+  assert!(buf[6..].iter().all(|&unit| unit == 0x5A5A));
+
+  // #2102: the NUL stays inside the caller's slice. Each case starts
+  // from a fresh sentinel buffer; a later case must not observe an earlier
+  // write.
+  let mut backing = [0x7777u16; 8];
+  {
+    let (buf, rest) = backing.split_at_mut(4);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, [u16::from(b'A'), u16::from(b'B'), u16::from(b'C'), 0]);
+    assert_eq!(rest, &[0x7777u16; 4]);
+  }
+  backing.fill(0x7777);
+  {
+    let (buf, rest) = backing.split_at_mut(1);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, &[0]);
+    assert_eq!(rest, &[0x7777u16; 7]);
+  }
+  backing.fill(0x7777);
+  {
+    let (buf, rest) = backing.split_at_mut(0);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x7777u16; 8]);
+  }
+
+  let mut backing8 = [0x77u8; 8];
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"ABC\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  backing8.fill(0x77);
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 8, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"IJK\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  backing8.fill(0x77);
+  {
+    let (buf, rest) = backing8.split_at_mut(0);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x77u8; 8]);
+  }
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 8];
+  {
+    let (buf, _) = uninit.split_at_mut(4);
+    s.write_one_byte_uninit_v2(scope, 2, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(&uninit, b"CDE\0\x77\x77\x77\x77");
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 4];
+  {
+    let (buf, _) = uninit.split_at_mut(0);
+    s.write_one_byte_uninit_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(uninit, [0x77u8; 4]);
+
+  // UTF-16 offset, not a byte offset.
+  let dino = v8::String::new(scope, "\u{1f995}AB").unwrap();
+  let mut buf = [0x5A5Au16; 4];
+  dino.write_v2(scope, 1, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(buf, [0xDD95, u16::from(b'A'), u16::from(b'B'), 0x5A5A]);
+
+  // #2100 probe B: a buffer the size of a large string, starting at the
+  // midpoint, must not read past the string.
+  let n = 1 << 18;
+  let data = vec![b'x'; n];
+  let long =
+    v8::String::new_from_one_byte(scope, &data, v8::NewStringType::Normal)
+      .unwrap();
+  let mut wide = vec![0x5A5Au16; n];
+  long.write_v2(scope, (n / 2) as u32, &mut wide, v8::WriteFlags::empty());
+  assert!(wide[..n / 2].iter().all(|&unit| unit == u16::from(b'x')));
+  assert!(wide[n / 2..].iter().all(|&unit| unit == 0x5A5A));
+}
+
+#[test]
 #[allow(clippy::float_cmp)]
 fn escapable_handle_scope() {
   let _setup_guard = setup::parallel_test();
@@ -781,6 +903,98 @@ fn microtasks() {
 
     assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 2);
   }
+}
+
+#[test]
+fn isolate_groups() {
+  let _setup_guard = setup::parallel_test();
+
+  // The default group always exists, and is equal to itself.
+  let default_group = v8::IsolateGroup::get_default();
+  assert_eq!(default_group, v8::IsolateGroup::default());
+  assert_eq!(default_group, default_group.clone());
+
+  // An isolate created without naming a group lands in the default one.
+  {
+    let isolate = v8::Isolate::new(Default::default());
+    assert_eq!(isolate.get_group(), default_group);
+  }
+
+  {
+    let isolate =
+      &mut v8::Isolate::new_with_group(&default_group, Default::default());
+    assert_eq!(isolate.get_group(), default_group);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let result = eval(scope, "1 + 1").unwrap().int32_value(scope).unwrap();
+    assert_eq!(result, 2);
+  }
+
+  if !v8::IsolateGroup::can_create_new_groups() {
+    // Multiple groups need pointer compression in multi-cage mode, which is not
+    // how this crate's published builds are configured. Everything below is
+    // skipped rather than failing, so the binding still gets exercised above.
+    assert!(v8::IsolateGroup::try_create().is_none());
+    eprintln!(
+      "isolate_groups: skipping multi-group checks, V8 was built without \
+       support for creating new isolate groups"
+    );
+    return;
+  }
+
+  let group1 = v8::IsolateGroup::create();
+  let group2 = v8::IsolateGroup::create();
+  assert_ne!(group1, group2);
+  assert_ne!(group1, default_group);
+  assert_eq!(group1, group1.clone());
+
+  // The isolate acquires its own reference to the group, so the caller's
+  // handle can be dropped while the isolate remains alive.
+  {
+    let group = v8::IsolateGroup::create();
+    let isolate = &mut v8::Isolate::new_with_group(&group, Default::default());
+    drop(group);
+    let isolate_group = isolate.get_group();
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let result = eval(scope, "1 + 1").unwrap().int32_value(scope).unwrap();
+    assert_eq!(result, 2);
+    drop(isolate_group);
+  }
+
+  // Two isolates asked for the same group land in the same group, and isolates
+  // in distinct groups run independently on their own threads.
+  fn run_in_group(group: v8::IsolateGroup) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+      for _ in 0..2 {
+        let isolate =
+          &mut v8::Isolate::new_with_group(&group, Default::default());
+        // Both iterations ask for the same group and get it, so this is what
+        // establishes that `new_with_group` honours its argument rather than
+        // quietly falling back to the default group.
+        assert_eq!(isolate.get_group(), group);
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let result = eval(scope, "1 + 1").unwrap().int32_value(scope).unwrap();
+        assert_eq!(result, 2);
+      }
+    })
+  }
+
+  let threads = [
+    run_in_group(default_group.clone()),
+    run_in_group(group1.clone()),
+    run_in_group(group2.clone()),
+  ];
+  for thread in threads {
+    thread.join().unwrap();
+  }
+
+  // Dropping our references is safe while the groups' isolates are long gone.
+  drop((group1, group2, default_group));
 }
 
 #[test]
@@ -1003,6 +1217,83 @@ fn backing_store_segfault() {
   array_buffer_allocator.assert_use_count_eq(2);
   drop(array_buffer_allocator);
   drop(shared_bs); // Error occurred here.
+}
+
+#[test]
+fn resizable_backing_store_deref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let code = v8::String::new(
+    scope,
+    "globalThis.rab = new ArrayBuffer(1 << 20, { maxByteLength: 1 << 20 }); rab",
+  )
+  .unwrap();
+  let v = v8::Script::compile(scope, code, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  let ab: v8::Local<v8::ArrayBuffer> = v.try_into().unwrap();
+  let bs = ab.get_backing_store();
+  assert!(bs.is_resizable_by_user_javascript());
+  assert_eq!(bs.byte_length(), 1 << 20);
+
+  // Deref must not hand out a slice that can be invalidated by JS resize().
+  let slice: &[std::cell::Cell<u8>] = &bs;
+  assert!(slice.is_empty());
+
+  // as_slice_unchecked exposes the current length when no JS runs during the borrow.
+  {
+    let unchecked = unsafe { bs.as_slice_unchecked() };
+    assert_eq!(unchecked.len(), 1 << 20);
+    unchecked[0].set(42);
+  }
+
+  let shrink = v8::String::new(scope, "rab.resize(0)").unwrap();
+  v8::Script::compile(scope, shrink, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  assert_eq!(bs.byte_length(), 0);
+  assert!(slice.is_empty());
+}
+
+#[test]
+fn growable_shared_backing_store_deref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let code = v8::String::new(
+    scope,
+    "globalThis.gsab = new SharedArrayBuffer(16, { maxByteLength: 1 << 20 }); gsab",
+  )
+  .unwrap();
+  let v = v8::Script::compile(scope, code, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  let sab: v8::Local<v8::SharedArrayBuffer> = v.try_into().unwrap();
+  let bs = sab.get_backing_store();
+  assert!(bs.is_shared());
+  assert!(bs.is_resizable_by_user_javascript());
+
+  // Growable SABs never shrink, so deref still exposes the current length.
+  let slice: &[std::cell::Cell<u8>] = &bs;
+  assert_eq!(slice.len(), 16);
+  slice[15].set(7);
+
+  let grow = v8::String::new(scope, "gsab.grow(1 << 20)").unwrap();
+  v8::Script::compile(scope, grow, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  assert_eq!(slice[15].get(), 7);
 }
 
 #[test]
@@ -4701,6 +4992,8 @@ fn context_get_extras_binding_object() {
   }
 }
 
+// machopo: its V8 is built without `v8_enable_javascript_promise_hooks`.
+#[ignore]
 #[test]
 fn context_promise_hooks() {
   let _setup_guard = setup::parallel_test();
@@ -4808,6 +5101,8 @@ fn context_promise_hooks() {
   }
 }
 
+// machopo: its V8 is built without `v8_enable_javascript_promise_hooks`.
+#[ignore]
 #[test]
 fn context_promise_hooks_partial() {
   let _setup_guard = setup::parallel_test();
@@ -7811,7 +8106,8 @@ fn inspector_exception_thrown() {
   assert_eq!(channel.state.borrow().count_send_notification, 2);
   let notification =
     channel.state.borrow().notifications.get(1).unwrap().clone();
-  let expected_notification = "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"timestamp\":0,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"test exception\",\"lineNumber\":0,\"columnNumber\":0,\"scriptId\":\"1\",\"url\":\"file://exception.js\",\"exception\":{\"type\":\"object\",\"subtype\":\"error\",\"className\":\"Error\",\"description\":\"Error: This is a test error\",\"objectId\":\"1.1.1\",\"preview\":{\"type\":\"object\",\"subtype\":\"error\",\"description\":\"Error: This is a test error\",\"overflow\":false,\"properties\":[{\"name\":\"stack\",\"type\":\"string\",\"value\":\"Error: This is a test error\"},{\"name\":\"message\",\"type\":\"string\",\"value\":\"This is a test error\"}]}},\"executionContextId\":1}}}";
+  // Untrusted sessions report isolate id 0 in object ids since V8 15.8.
+  let expected_notification = "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"timestamp\":0,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"test exception\",\"lineNumber\":0,\"columnNumber\":0,\"scriptId\":\"1\",\"url\":\"file://exception.js\",\"exception\":{\"type\":\"object\",\"subtype\":\"error\",\"className\":\"Error\",\"description\":\"Error: This is a test error\",\"objectId\":\"0.1.1\",\"preview\":{\"type\":\"object\",\"subtype\":\"error\",\"description\":\"Error: This is a test error\",\"overflow\":false,\"properties\":[{\"name\":\"stack\",\"type\":\"string\",\"value\":\"Error: This is a test error\"},{\"name\":\"message\",\"type\":\"string\",\"value\":\"This is a test error\"}]}},\"executionContextId\":1}}}";
   assert_eq!(notification, expected_notification);
 }
 
@@ -8932,7 +9228,11 @@ fn synthetic_evaluation_steps<'s>(
     scope.reset();
   }
 
-  Some(v8::undefined(scope).into())
+  // V8 requires the evaluation steps to return a resolved promise.
+  let resolver = v8::PromiseResolver::new(scope).unwrap();
+  let undefined = v8::undefined(scope);
+  resolver.resolve(scope, undefined.into()).unwrap();
+  Some(resolver.get_promise(scope).into())
 }
 
 #[test]
@@ -9119,6 +9419,67 @@ fn date() {
 }
 
 #[test]
+fn date_to_string() {
+  let time = 1_291_404_900_000.; // 2010-12-03 19:35:00 UTC
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+
+  v8::scope!(let scope, isolate);
+
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let date = v8::Date::new(scope, time).unwrap();
+
+  assert_eq!(
+    date.to_iso_string(scope).to_rust_string_lossy(scope),
+    "2010-12-03T19:35:00.000Z"
+  );
+  assert_eq!(
+    date.to_utc_string(scope).to_rust_string_lossy(scope),
+    "Fri, 03 Dec 2010 19:35:00 GMT"
+  );
+}
+
+#[test]
+fn date_parse() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+
+  v8::scope!(let scope, isolate);
+
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let source = v8::String::new(scope, "2010-12-03T19:35:00.000Z").unwrap();
+  let date = v8::Date::parse(scope, source).unwrap();
+  assert_eq!(date.value_of(), 1_291_404_900_000.);
+  assert_eq!(
+    date.to_iso_string(scope).to_rust_string_lossy(scope),
+    "2010-12-03T19:35:00.000Z"
+  );
+
+  // An unparsable string yields a Date whose value is NaN rather than an
+  // empty handle.
+  let source = v8::String::new(scope, "not a date at all").unwrap();
+  let date = v8::Date::parse(scope, source).unwrap();
+  assert!(date.value_of().is_nan());
+
+  // Stringifying a NaN date does not throw the way JS `toISOString()` does,
+  // and does not return an empty handle either, so the conversions below are
+  // infallible.
+  assert_eq!(
+    date.to_iso_string(scope).to_rust_string_lossy(scope),
+    "Invalid Date"
+  );
+  assert_eq!(
+    date.to_utc_string(scope).to_rust_string_lossy(scope),
+    "Invalid Date"
+  );
+}
+
+#[test]
 fn symbol() {
   let _setup_guard = setup::parallel_test();
   let isolate = &mut v8::Isolate::new(Default::default());
@@ -9155,6 +9516,12 @@ fn symbol() {
 
   let s = eval(scope, "Symbol.asyncIterator").unwrap();
   assert!(s == v8::Symbol::get_async_iterator(scope));
+
+  let s = eval(scope, "Symbol.dispose").unwrap();
+  assert!(s == v8::Symbol::get_dispose(scope));
+
+  let s = eval(scope, "Symbol.asyncDispose").unwrap();
+  assert!(s == v8::Symbol::get_async_dispose(scope));
 }
 
 #[test]
@@ -10035,6 +10402,12 @@ fn wasm_streaming_callback() {
   assert!(global.get(scope, name).unwrap().is_null());
 
   ws.finish();
+  // machopo: V8 finishes in a task of its own.
+  while v8::Platform::pump_message_loop(
+    &v8::V8::get_current_platform(),
+    scope,
+    false, // don't block if there are no tasks
+  ) {}
   assert!(!scope.has_pending_background_tasks());
 
   let result = global.get(scope, name).unwrap();
@@ -10441,6 +10814,7 @@ fn run_with_rust_allocator() {
       allocate_uninitialized,
       free,
       drop,
+      max_allocation_size: None,
     };
   let count = Arc::new(AtomicUsize::new(0));
 
@@ -10499,6 +10873,85 @@ fn run_with_rust_allocator() {
     let result = script.run(scope).unwrap();
     assert_eq!(result.to_rust_string_lossy(scope), "OK");
   }
+}
+
+#[test]
+#[cfg(not(feature = "v8_enable_sandbox"))]
+fn run_with_rust_allocator_max_allocation_size() {
+  use std::ffi::c_void;
+  use std::mem::MaybeUninit;
+  use std::sync::Arc;
+
+  const LIMIT: usize = 32 * 1024;
+
+  // The allocation functions deliberately do not enforce the limit, so every
+  // rejection below must come from `max_allocation_size`.
+  unsafe extern "C" fn allocate(_limit: &usize, n: usize) -> *mut c_void {
+    let store = vec![0u8; n].into_boxed_slice();
+    Box::into_raw(store) as *mut c_void
+  }
+  unsafe extern "C" fn allocate_uninitialized(
+    _limit: &usize,
+    n: usize,
+  ) -> *mut c_void {
+    let mut store: Vec<MaybeUninit<u8>> = Vec::with_capacity(n);
+    unsafe { store.set_len(n) };
+    Box::into_raw(store.into_boxed_slice()) as *mut [u8] as *mut c_void
+  }
+  unsafe extern "C" fn free(_limit: &usize, data: *mut c_void, n: usize) {
+    let _ = unsafe {
+      Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, n))
+    };
+  }
+  unsafe extern "C" fn drop(limit: *const usize) {
+    unsafe { Arc::from_raw(limit) };
+  }
+  unsafe extern "C" fn max_allocation_size(limit: &usize) -> usize {
+    *limit
+  }
+
+  let vtable: &'static v8::RustAllocatorVtable<usize> =
+    &v8::RustAllocatorVtable {
+      allocate,
+      allocate_uninitialized,
+      free,
+      drop,
+      max_allocation_size: Some(max_allocation_size),
+    };
+  let limit = Arc::new(LIMIT);
+
+  let _setup_guard = setup::parallel_test();
+  let create_params =
+    v8::CreateParams::default().array_buffer_allocator(unsafe {
+      v8::new_rust_allocator(Arc::into_raw(limit), vtable)
+    });
+  let isolate = &mut v8::Isolate::new(create_params);
+
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT).is_some());
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT + 1).is_none());
+
+  let source = v8::String::new(
+    scope,
+    r#"
+      const LIMIT = 32 * 1024;
+      new ArrayBuffer(LIMIT);
+      const rab = new ArrayBuffer(LIMIT / 2, { maxByteLength: LIMIT });
+      rab.resize(LIMIT);
+      let fixedRejected = false;
+      try { new ArrayBuffer(LIMIT + 1); } catch (e) { fixedRejected = e instanceof RangeError; }
+      let resizableRejected = false;
+      try { new ArrayBuffer(0, { maxByteLength: LIMIT + 1 }); } catch (e) { resizableRejected = e instanceof RangeError; }
+      fixedRejected && resizableRejected ? "OK" : "FAIL";
+    "#,
+  )
+  .unwrap();
+  let script = v8::Script::compile(scope, source, None).unwrap();
+  let result = script.run(scope).unwrap();
+  assert_eq!(result.to_rust_string_lossy(scope), "OK");
 }
 
 // Same as heap_limits()
@@ -13512,6 +13965,121 @@ fn microtask_queue_new() {
 }
 
 #[test]
+fn context_detach_global_reuses_global_object() {
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let scope = scope.init();
+  let global_template = v8::ObjectTemplate::new(&scope);
+  let context = v8::Context::new(
+    &scope,
+    v8::ContextOptions {
+      global_template: Some(global_template),
+      ..Default::default()
+    },
+  );
+  let global_object = context.global(&scope);
+
+  context.detach_global();
+  let reused_context = v8::Context::new(
+    &scope,
+    v8::ContextOptions {
+      global_template: Some(global_template),
+      global_object: Some(global_object.into()),
+      ..Default::default()
+    },
+  );
+
+  assert_eq!(global_object, reused_context.global(&scope));
+}
+
+#[test]
+#[should_panic(
+  expected = "cannot set a microtask queue on a context whose global object has been detached"
+)]
+fn context_set_microtask_queue_panics_after_detach() {
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let mut scope = scope.init();
+  let queue =
+    v8::MicrotaskQueue::new(&mut scope, v8::MicrotasksPolicy::Explicit);
+  let context = v8::Context::new(&scope, Default::default());
+
+  context.detach_global();
+  context.set_microtask_queue(queue.as_ref());
+}
+
+#[test]
+fn context_detach_global_cancels_its_microtasks() {
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let mut scope = scope.init();
+  let queue =
+    v8::MicrotaskQueue::new(&mut scope, v8::MicrotasksPolicy::Explicit);
+
+  let detached_context = v8::Context::new(&scope, Default::default());
+  detached_context.set_microtask_queue(queue.as_ref());
+  let active_context = v8::Context::new(&scope, Default::default());
+  active_context.set_microtask_queue(queue.as_ref());
+
+  static DETACHED_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+  static ACTIVE_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+  DETACHED_CALL_COUNT.store(0, Ordering::SeqCst);
+  ACTIVE_CALL_COUNT.store(0, Ordering::SeqCst);
+
+  {
+    let mut context_scope = v8::ContextScope::new(&mut scope, detached_context);
+    let task = v8::Function::new(
+      &mut context_scope,
+      |_: &mut v8::PinScope,
+       _: v8::FunctionCallbackArguments,
+       _: v8::ReturnValue<v8::Value>| {
+        DETACHED_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+      },
+    )
+    .unwrap();
+    queue.enqueue_microtask(&mut context_scope, task);
+  }
+  let active_task = {
+    let mut context_scope = v8::ContextScope::new(&mut scope, active_context);
+    let task = v8::Function::new(
+      &mut context_scope,
+      |_: &mut v8::PinScope,
+       _: v8::FunctionCallbackArguments,
+       _: v8::ReturnValue<v8::Value>| {
+        ACTIVE_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+      },
+    )
+    .unwrap();
+    queue.enqueue_microtask(&mut context_scope, task);
+    task
+  };
+
+  detached_context.detach_global();
+  assert!(detached_context.get_microtask_queue().is_none());
+  {
+    let mut context_scope = v8::ContextScope::new(&mut scope, active_context);
+    queue.perform_checkpoint(&mut context_scope);
+  }
+
+  assert_eq!(DETACHED_CALL_COUNT.load(Ordering::SeqCst), 0);
+  assert_eq!(ACTIVE_CALL_COUNT.load(Ordering::SeqCst), 1);
+
+  {
+    let mut context_scope = v8::ContextScope::new(&mut scope, active_context);
+    queue.enqueue_microtask(&mut context_scope, active_task);
+    queue.perform_checkpoint(&mut context_scope);
+  }
+  assert_eq!(DETACHED_CALL_COUNT.load(Ordering::SeqCst), 0);
+  assert_eq!(ACTIVE_CALL_COUNT.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn clear_slots_annex_uninitialized() {
   let _setup_guard = setup::parallel_test();
   let mut isolate = v8::Isolate::new(Default::default());
@@ -13727,6 +14295,81 @@ fn to_rust_string_lossy_wtf16_simd_path() {
     .map(|i| if i == 10 { '\u{FFFD}' } else { '世' })
     .collect();
   assert_eq!(s2.to_rust_string_lossy(scope), expected);
+}
+
+// machopo: characters another thread writes while they are converted, as
+// whoever broke V8 may: the string is one of what was there, in UTF-8, and
+// nothing is written past it.
+#[test]
+fn to_rust_string_lossy_of_characters_being_written() {
+  use std::sync::atomic::AtomicBool;
+  use std::sync::atomic::AtomicU16;
+  use std::sync::atomic::Ordering;
+
+  /// Ends the writer as it drops: if a check fails, too.
+  struct Done<'a>(&'a AtomicBool);
+  impl Drop for Done<'_> {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Relaxed);
+    }
+  }
+
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let mut scope = scope.init();
+  let context = v8::Context::new(&scope, Default::default());
+  let scope = &mut v8::ContextScope::new(&mut scope, context);
+
+  // One-byte ASCII and Latin-1, two-byte ASCII and a lone surrogate: two
+  // characters a unit, or one.
+  for (two_byte, len, values) in [
+    (false, 24, [0x6161, 0xE9E9]),
+    (false, 400, [0x6161, 0xE9E9]),
+    (true, 24, [0x61, 0xD800]),
+    (true, 400, [0x61, 0xD800]),
+  ] {
+    let s = if two_byte {
+      let units = vec![0x4E16; len];
+      v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
+    } else {
+      let bytes = vec![b'a'; len];
+      v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal)
+    }
+    .unwrap();
+    // Nothing collects from here on: the characters stay where they are.
+    let (chars, units) = match v8::ValueView::new(scope, s).data() {
+      v8::ValueViewData::OneByte(bytes) => {
+        (bytes.as_ptr().cast::<AtomicU16>(), bytes.len() / 2)
+      }
+      v8::ValueViewData::TwoByte(units) => (units.as_ptr().cast(), units.len()),
+    };
+    assert!(chars.is_aligned());
+    let chars = unsafe { std::slice::from_raw_parts(chars, units) };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+      threads.spawn(|| {
+        while !done.load(Ordering::Relaxed) {
+          for value in values {
+            for char in chars {
+              char.store(value, Ordering::Relaxed);
+            }
+          }
+        }
+      });
+      let _done = Done(&done);
+      let (mut rounds, mut lengths) = (0, std::collections::HashSet::new());
+      // Until two lengths were seen, for the writer to have run.
+      while rounds < 20_000 || (lengths.len() < 2 && rounds < 20_000_000) {
+        rounds += 1;
+        let text = s.to_rust_string_lossy(scope);
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert_eq!(text.chars().count(), len);
+        lengths.insert(text.len());
+      }
+      assert!(lengths.len() > 1, "{two_byte} {len}: nothing was written");
+    });
+  }
 }
 
 #[test]
@@ -14064,6 +14707,7 @@ fn test_regexp() {
 
   let subject = v8::String::new(scope, "abbbc").unwrap();
   let result = regexp.exec(scope, subject).unwrap();
+  let result = v8::Local::<v8::Object>::try_from(result).unwrap();
 
   let full = result.get_index(scope, 0).unwrap();
   assert_eq!(full.to_rust_string_lossy(scope), "abbbc");
@@ -14079,6 +14723,129 @@ fn test_regexp() {
   let groups_key = v8::String::new(scope, "groups").unwrap();
   let groups = result.get(scope, groups_key.into()).unwrap();
   assert!(groups.is_undefined());
+}
+
+#[test]
+fn test_regexp_backtrack_limit() {
+  let _setup_guard = setup::parallel_test();
+
+  let mut isolate = v8::Isolate::new(Default::default());
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let mut scope = scope.init();
+  let context = v8::Context::new(&scope, Default::default());
+  let scope = &mut v8::ContextScope::new(&mut scope, context);
+
+  // A pattern that backtracks catastrophically, and a subject that does match
+  // it, but only after the leading run of "a"s has been explored exhaustively:
+  // the "!" forces roughly 2^20 backtracks before the engine gives up on
+  // position 0 and goes on to find "aaaab" further along.
+  //
+  // This makes the two cases below differ in their *result*, not just in how
+  // long they take: without a limit the subject matches, and with a limit far
+  // below the required number of backtracks it does not.
+  let pattern = v8::String::new(scope, "(a*)*b").unwrap();
+  let subject_src = format!("{}!aaaab", "a".repeat(20));
+  let subject = v8::String::new(scope, &subject_src).unwrap();
+
+  // Without a limit, the engine spends all the backtracks it needs and finds
+  // the match.
+  let regexp =
+    v8::RegExp::new(scope, pattern, v8::RegExpCreationFlags::empty()).unwrap();
+  assert_eq!(
+    regexp.get_source(scope).to_rust_string_lossy(scope),
+    "(a*)*b"
+  );
+  let matched = regexp
+    .exec(scope, subject)
+    .is_some_and(|result| !result.is_null());
+  assert!(matched, "unlimited regexp should match {subject_src:?}");
+
+  // With a very low backtrack limit the budget is exhausted long before the
+  // match is reached, and a match failure is returned instead. A failed match
+  // is reported as a null result rather than an empty handle.
+  let limited = v8::RegExp::new_with_backtrack_limit(
+    scope,
+    pattern,
+    v8::RegExpCreationFlags::empty(),
+    10,
+  )
+  .unwrap();
+  assert_eq!(
+    limited.get_source(scope).to_rust_string_lossy(scope),
+    "(a*)*b"
+  );
+  let matched = limited
+    .exec(scope, subject)
+    .is_some_and(|result| !result.is_null());
+  assert!(
+    !matched,
+    "backtrack limit should have forced a match failure"
+  );
+
+  // A subject that matches without exceeding the limit is still matched.
+  let easy = v8::String::new(scope, "ab").unwrap();
+  let matched = limited
+    .exec(scope, easy)
+    .is_some_and(|result| !result.is_null());
+  assert!(matched);
+
+  // The largest limit V8 accepts is accepted, i.e. the bound is not off by
+  // one. The limit is high enough that the easy subject still matches.
+  let at_max = v8::RegExp::new_with_backtrack_limit(
+    scope,
+    pattern,
+    v8::RegExpCreationFlags::empty(),
+    v8::RegExp::max_backtrack_limit(),
+  )
+  .unwrap();
+  let matched = at_max
+    .exec(scope, easy)
+    .is_some_and(|result| !result.is_null());
+  assert!(matched);
+}
+
+// Zero is V8's kNoBacktrackLimit sentinel, and NewWithBacktrackLimit ApiChecks
+// against it — which aborts the process rather than returning an empty handle,
+// even in release builds. The binding rejects it first.
+#[test]
+#[should_panic(expected = "backtrack_limit must not be zero")]
+fn test_regexp_backtrack_limit_zero_panics() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let pattern = v8::String::new(scope, "a").unwrap();
+  let _ = v8::RegExp::new_with_backtrack_limit(
+    scope,
+    pattern,
+    v8::RegExpCreationFlags::empty(),
+    0,
+  );
+}
+
+// Likewise, V8 requires the limit to be a valid Smi and aborts otherwise. The
+// Smi range depends on pointer compression, so the bound comes from V8.
+#[test]
+#[should_panic(expected = "exceeds the maximum")]
+fn test_regexp_backtrack_limit_too_large_panics() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let max = v8::RegExp::max_backtrack_limit();
+  assert!(max < u32::MAX, "max backtrack limit should leave headroom");
+
+  let pattern = v8::String::new(scope, "a").unwrap();
+  let _ = v8::RegExp::new_with_backtrack_limit(
+    scope,
+    pattern,
+    v8::RegExpCreationFlags::empty(),
+    max + 1,
+  );
 }
 
 #[test]
@@ -16205,5 +16972,1013 @@ fn object_call_as_function_with_context() {
         .unwrap(),
       2
     );
+  }
+}
+
+#[test]
+fn boolean_value() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  assert!(v8::Boolean::new(scope, true).value());
+  assert!(!v8::Boolean::new(scope, false).value());
+
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let t = eval(scope, "true").unwrap();
+  let t = v8::Local::<v8::Boolean>::try_from(t).unwrap();
+  assert!(t.value());
+
+  let f = eval(scope, "1 === 2").unwrap();
+  let f = v8::Local::<v8::Boolean>::try_from(f).unwrap();
+  assert!(!f.value());
+}
+
+#[test]
+fn is_weak_ref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let weak_ref = eval(scope, "new WeakRef({})").unwrap();
+  assert!(weak_ref.is_weak_ref());
+  assert!(!weak_ref.is_wasm_null());
+
+  let not_a_weak_ref = eval(scope, "new WeakMap()").unwrap();
+  assert!(!not_a_weak_ref.is_weak_ref());
+
+  let object = eval(scope, "({})").unwrap();
+  assert!(!object.is_weak_ref());
+  assert!(!object.is_wasm_null());
+}
+
+#[test]
+fn string_equals() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let a = v8::String::new(scope, "hello").unwrap();
+  let b = v8::String::new(scope, "hello").unwrap();
+  let c = v8::String::new(scope, "world").unwrap();
+
+  // Distinct handles with equal contents compare equal by contents.
+  assert!(a.string_equals(b));
+  assert!(b.string_equals(a));
+  assert!(!a.string_equals(c));
+  assert!(a.string_equals(a));
+}
+
+#[test]
+fn internalize_string() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let a = v8::String::new(scope, "some string").unwrap();
+  let b = v8::String::new(scope, "some string").unwrap();
+
+  let a_internalized = a.internalize_string(scope);
+  let b_internalized = b.internalize_string(scope);
+
+  // Internalizing two equal strings yields the same object.
+  assert_eq!(a_internalized, b_internalized);
+  assert_eq!(a_internalized.to_rust_string_lossy(scope), "some string");
+
+  let c = v8::String::new(scope, "other string").unwrap();
+  assert_ne!(a_internalized, c.internalize_string(scope));
+}
+
+#[test]
+fn array_iterate() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let array = eval(scope, "[10, 20, 30, 40]").unwrap();
+  let array = v8::Local::<v8::Array>::try_from(array).unwrap();
+
+  // Visit every element. Every callback below observes only the element's type
+  // tag and local state: no V8 allocation, no reentry into V8, no mutation of
+  // the array, no panic, and the element handle never escapes.
+  let mut seen = Vec::new();
+  // SAFETY: the callback does not allocate, reenter V8, mutate the array, or
+  // let the element handle escape.
+  let result = unsafe {
+    array.iterate(scope, |index, element| {
+      seen.push((index, element.is_number()));
+      v8::ArrayIterationResult::Continue
+    })
+  };
+  assert_eq!(result, Some(()));
+  assert_eq!(seen, vec![(0, true), (1, true), (2, true), (3, true)]);
+
+  // The elements are the ones we expect, read back outside of iterate().
+  assert_eq!(array.length(), 4);
+  for (index, expected) in [10u32, 20, 30, 40].into_iter().enumerate() {
+    let value = array.get_index(scope, index as u32).unwrap();
+    assert_eq!(value.uint32_value(scope).unwrap(), expected);
+  }
+
+  // Break out early.
+  let mut count = 0;
+  // SAFETY: as above.
+  let result = unsafe {
+    array.iterate(scope, |_index, _element| {
+      count += 1;
+      if count == 2 {
+        v8::ArrayIterationResult::Break
+      } else {
+        v8::ArrayIterationResult::Continue
+      }
+    })
+  };
+  assert_eq!(result, Some(()));
+  assert_eq!(count, 2);
+
+  // Terminating with Exception reports failure to the caller.
+  let mut count = 0;
+  // SAFETY: as above.
+  let result = unsafe {
+    array.iterate(scope, |_index, _element| {
+      count += 1;
+      v8::ArrayIterationResult::Exception
+    })
+  };
+  assert_eq!(result, None);
+  assert_eq!(count, 1);
+
+  // An empty array never invokes the callback.
+  let empty = v8::Array::new(scope, 0);
+  let mut called = false;
+  // SAFETY: as above.
+  let result = unsafe {
+    empty.iterate(scope, |_index, _element| {
+      called = true;
+      v8::ArrayIterationResult::Continue
+    })
+  };
+  assert_eq!(result, Some(()));
+  assert!(!called);
+}
+
+#[test]
+fn array_iterate_holey() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  // A holey array takes a different branch in V8's fast iteration path, which
+  // substitutes `undefined` for each hole rather than passing an empty handle.
+  let array = eval(scope, "[1, , 3, , ]").unwrap();
+  let array = v8::Local::<v8::Array>::try_from(array).unwrap();
+  assert_eq!(array.length(), 4);
+
+  let mut seen = Vec::new();
+  // SAFETY: the callback does not allocate, reenter V8, mutate the array, or
+  // let the element handle escape.
+  let result = unsafe {
+    array.iterate(scope, |index, element| {
+      seen.push((index, element.is_undefined(), element.is_number()));
+      v8::ArrayIterationResult::Continue
+    })
+  };
+
+  assert_eq!(result, Some(()));
+  assert_eq!(
+    seen,
+    vec![
+      (0, false, true),
+      (1, true, false),
+      (2, false, true),
+      (3, true, false),
+    ]
+  );
+}
+
+#[test]
+fn array_iterate_throws() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let array = eval(scope, "[10, 20, 30]").unwrap();
+  let array = v8::Local::<v8::Array>::try_from(array).unwrap();
+
+  v8::tc_scope!(let tc, scope);
+
+  // Allocate the exception up front: V8 permits the callback to allocate only
+  // if the iteration then terminates immediately, which returning `Exception`
+  // does, but keeping the allocation outside the callback avoids the question
+  // entirely.
+  let exception: v8::Local<v8::Value> =
+    v8::String::new(tc, "boom").unwrap().into();
+
+  // Reborrow as a shared reference so the scope can be both passed to
+  // iterate() and used from inside the callback.
+  let tc = &*tc;
+
+  let mut count = 0;
+  // SAFETY: throwing and then immediately terminating the iteration is the
+  // one reentry V8 explicitly permits (see the comment in FastIterateArray);
+  // the allocation was hoisted out above, and the handle does not escape.
+  let result = unsafe {
+    array.iterate(tc, |_index, _element| {
+      count += 1;
+      tc.throw_exception(exception);
+      v8::ArrayIterationResult::Exception
+    })
+  };
+
+  // Terminating with `Exception` reports `None`, and the exception thrown by
+  // the callback is observable through the TryCatch, as the docs describe.
+  assert_eq!(result, None);
+  assert_eq!(count, 1);
+  assert!(tc.has_caught());
+  assert!(tc.exception().unwrap().strict_equals(exception));
+}
+
+#[test]
+fn find_instance_in_prototype_chain() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let base = v8::FunctionTemplate::new(scope, fortytwo_callback);
+  let derived = v8::FunctionTemplate::new(scope, fortytwo_callback);
+  derived.inherit(base);
+
+  let derived_instance = derived
+    .get_function(scope)
+    .unwrap()
+    .new_instance(scope, &[])
+    .unwrap();
+
+  // The instance itself is found for its own template...
+  let found = derived_instance
+    .find_instance_in_prototype_chain(scope, derived)
+    .unwrap();
+  assert_eq!(found, derived_instance);
+
+  // ...and also for the template it inherits from.
+  let found = derived_instance
+    .find_instance_in_prototype_chain(scope, base)
+    .unwrap();
+  assert_eq!(found, derived_instance);
+
+  // An unrelated template is not found anywhere in the chain.
+  let unrelated = v8::FunctionTemplate::new(scope, fortytwo_callback);
+  assert!(
+    derived_instance
+      .find_instance_in_prototype_chain(scope, unrelated)
+      .is_none()
+  );
+}
+
+#[test]
+fn context_tagged_embedder_data() {
+  use std::ffi::c_void;
+
+  const TAG_A: u16 = 1;
+  const TAG_B: u16 = 2;
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let context = v8::Context::new(scope, Default::default());
+
+  let value_a: u64 = 0xabcd;
+  let value_b: u64 = 0x1234;
+
+  unsafe {
+    context.set_aligned_pointer_in_embedder_data_with_tag(
+      0,
+      std::ptr::from_ref(&value_a) as *mut c_void,
+      TAG_A,
+    );
+    context.set_aligned_pointer_in_embedder_data_with_tag(
+      1,
+      std::ptr::from_ref(&value_b) as *mut c_void,
+      TAG_B,
+    );
+  }
+
+  let actual_a =
+    context.get_aligned_pointer_from_embedder_data_with_tag(0, TAG_A);
+  assert_eq!(unsafe { *actual_a.cast::<u64>() }, value_a);
+
+  let actual_b =
+    context.get_aligned_pointer_from_embedder_data_with_tag(1, TAG_B);
+  assert_eq!(unsafe { *actual_b.cast::<u64>() }, value_b);
+
+  // The untagged accessors round-trip through the default tag.
+  let value_c: u64 = 0x5678;
+  unsafe {
+    context.set_aligned_pointer_in_embedder_data(
+      2,
+      std::ptr::from_ref(&value_c) as *mut c_void,
+    );
+  }
+  let actual_c = context.get_aligned_pointer_from_embedder_data_with_tag(
+    2,
+    v8::Context::EMBEDDER_DATA_TAG_DEFAULT,
+  );
+  assert_eq!(unsafe { *actual_c.cast::<u64>() }, value_c);
+
+  // The largest valid tag is accepted, i.e. the range check is not off by one.
+  let value_d: u64 = 0x9abc;
+  let max_tag = v8::Context::EMBEDDER_DATA_TAG_COUNT - 1;
+  unsafe {
+    // machopo: over `value_b`: V8 has no fourth index to give.
+    context.set_aligned_pointer_in_embedder_data_with_tag(
+      1,
+      std::ptr::from_ref(&value_d) as *mut c_void,
+      max_tag,
+    );
+  }
+  let actual_d =
+    context.get_aligned_pointer_from_embedder_data_with_tag(1, max_tag);
+  assert_eq!(unsafe { *actual_d.cast::<u64>() }, value_d);
+
+  context.clear_all_slots();
+}
+
+// V8 only detects a tag mismatch when the sandbox is enabled; without it the
+// tag is ignored and the stored pointer is returned regardless.
+#[test]
+#[cfg(feature = "v8_enable_sandbox")]
+fn context_embedder_data_tag_mismatch_reads_null() {
+  use std::ffi::c_void;
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let context = v8::Context::new(scope, Default::default());
+
+  let value: u64 = 0xabcd;
+  unsafe {
+    context.set_aligned_pointer_in_embedder_data_with_tag(
+      0,
+      std::ptr::from_ref(&value) as *mut c_void,
+      1,
+    );
+  }
+
+  // Reading with the tag it was written with returns the pointer...
+  let matching = context.get_aligned_pointer_from_embedder_data_with_tag(0, 1);
+  assert_eq!(unsafe { *matching.cast::<u64>() }, value);
+
+  // ...and reading with any other tag returns null rather than the pointer or
+  // some arbitrary value.
+  let mismatched =
+    context.get_aligned_pointer_from_embedder_data_with_tag(0, 2);
+  assert!(mismatched.is_null());
+
+  context.clear_all_slots();
+}
+
+#[test]
+#[should_panic(expected = "embedder data tag 15 is out of range")]
+fn context_embedder_data_tag_out_of_range_panics_on_set() {
+  use std::ffi::c_void;
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+
+  let value: u64 = 0xabcd;
+  // V8 would abort the process here; the range check turns it into a panic.
+  unsafe {
+    context.set_aligned_pointer_in_embedder_data_with_tag(
+      0,
+      std::ptr::from_ref(&value) as *mut c_void,
+      v8::Context::EMBEDDER_DATA_TAG_COUNT,
+    );
+  }
+}
+
+#[test]
+#[should_panic(expected = "embedder data tag 99 is out of range")]
+fn context_embedder_data_tag_out_of_range_panics_on_get() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+
+  context.get_aligned_pointer_from_embedder_data_with_tag(0, 99);
+}
+
+#[test]
+fn function_template_has_instance() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let templ = v8::FunctionTemplate::new(scope, fortytwo_callback);
+    let func = templ.get_function(scope).unwrap();
+    let instance = func.new_instance(scope, &[]).unwrap();
+    assert!(templ.has_instance(instance.into()));
+
+    let other = v8::Object::new(scope);
+    assert!(!templ.has_instance(other.into()));
+
+    let unrelated = v8::FunctionTemplate::new(scope, fortytwo_callback);
+    assert!(!unrelated.has_instance(instance.into()));
+  }
+}
+
+#[test]
+fn function_template_without_callback() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let templ = v8::FunctionTemplate::new_without_callback(scope);
+    let name = v8::String::new(scope, "Klass").unwrap();
+    templ.set_class_name(name);
+
+    // The instance template is still usable even though there is no call
+    // handler, which is the main reason to build a callback-less template.
+    let key = v8::String::new(scope, "answer").unwrap();
+    let value = v8::Integer::new(scope, 42);
+    templ.instance_template(scope).set(key.into(), value.into());
+
+    let func = templ.get_function(scope).unwrap();
+    let instance = func.new_instance(scope, &[]).unwrap();
+    assert!(templ.has_instance(instance.into()));
+    assert_eq!(
+      instance
+        .get(scope, key.into())
+        .unwrap()
+        .int32_value(scope)
+        .unwrap(),
+      42
+    );
+
+    // The template is usable as a constructor from JavaScript.
+    let global = context.global(scope);
+    let ctor_key = v8::String::new(scope, "Klass").unwrap();
+    global.set(scope, ctor_key.into(), func.into()).unwrap();
+    assert_eq!(
+      eval(scope, "new Klass().answer")
+        .unwrap()
+        .int32_value(scope),
+      Some(42)
+    );
+    assert!(
+      eval(scope, "new Klass() instanceof Klass")
+        .unwrap()
+        .boolean_value(scope)
+    );
+  }
+}
+
+#[test]
+fn template_set_lazy_data_property() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let getter = |scope: &mut v8::PinScope,
+                  _key: v8::Local<v8::Name>,
+                  args: v8::PropertyCallbackArguments,
+                  mut rv: v8::ReturnValue<v8::Value>| {
+      CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+      assert_eq!(args.data().to_rust_string_lossy(scope), "data");
+      let value = v8::Integer::new(scope, 42);
+      rv.set(value.into());
+    };
+
+    let key = v8::String::new(scope, "lazy").unwrap();
+    let data = v8::String::new(scope, "data").unwrap();
+
+    // Available on ObjectTemplate...
+    let obj_templ = v8::ObjectTemplate::new(scope);
+    obj_templ.set_lazy_data_property(
+      key.into(),
+      getter,
+      Some(data.into()),
+      v8::PropertyAttribute::NONE,
+    );
+    let obj = obj_templ.new_instance(scope).unwrap();
+
+    let global = context.global(scope);
+    let obj_key = v8::String::new(scope, "obj").unwrap();
+    global.set(scope, obj_key.into(), obj.into()).unwrap();
+
+    assert_eq!(
+      eval(scope, "obj.lazy").unwrap().int32_value(scope),
+      Some(42)
+    );
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+    // The second read hits the materialized data property, not the getter.
+    assert_eq!(
+      eval(scope, "obj.lazy").unwrap().int32_value(scope),
+      Some(42)
+    );
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+
+    // ...and on FunctionTemplate, where it installs a static property on the
+    // constructor itself.
+    CALL_COUNT.store(0, Ordering::SeqCst);
+    let fn_templ = v8::FunctionTemplate::new(scope, fortytwo_callback);
+    fn_templ.set_lazy_data_property(
+      key.into(),
+      getter,
+      Some(data.into()),
+      v8::PropertyAttribute::NONE,
+    );
+    let func = fn_templ.get_function(scope).unwrap();
+    let fn_key = v8::String::new(scope, "Klass").unwrap();
+    global.set(scope, fn_key.into(), func.into()).unwrap();
+    assert_eq!(
+      eval(scope, "Klass.lazy").unwrap().int32_value(scope),
+      Some(42)
+    );
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+  }
+}
+
+#[test]
+fn template_set_native_data_property() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let getter = |scope: &mut v8::PinScope,
+                  _key: v8::Local<v8::Name>,
+                  _args: v8::PropertyCallbackArguments,
+                  mut rv: v8::ReturnValue<v8::Value>| {
+      CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+      let value = v8::Integer::new(scope, 42);
+      rv.set(value.into());
+    };
+
+    // Reachable from FunctionTemplate, which previously had no binding for it.
+    let fn_templ = v8::FunctionTemplate::new(scope, fortytwo_callback);
+    let key = v8::String::new(scope, "native").unwrap();
+    fn_templ.set_native_data_property(
+      key.into(),
+      v8::AccessorConfiguration::new(getter),
+    );
+
+    let func = fn_templ.get_function(scope).unwrap();
+    let global = context.global(scope);
+    let fn_key = v8::String::new(scope, "Klass").unwrap();
+    global.set(scope, fn_key.into(), func.into()).unwrap();
+
+    assert_eq!(
+      eval(scope, "Klass.native").unwrap().int32_value(scope),
+      Some(42)
+    );
+    // Unlike a lazy data property, the callback runs on every access.
+    assert_eq!(
+      eval(scope, "Klass.native").unwrap().int32_value(scope),
+      Some(42)
+    );
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 2);
+  }
+}
+
+#[test]
+fn dictionary_template() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let templ = v8::DictionaryTemplate::new(scope, &["a", "b", "c"]);
+
+    let one = v8::Integer::new(scope, 1);
+    let two = v8::Integer::new(scope, 2);
+    let obj = templ
+      .new_instance(scope, &[Some(one.into()), None, Some(two.into())])
+      .unwrap();
+
+    let global = context.global(scope);
+    let key = v8::String::new(scope, "obj").unwrap();
+    global.set(scope, key.into(), obj.into()).unwrap();
+
+    assert_eq!(eval(scope, "obj.a").unwrap().int32_value(scope), Some(1));
+    // A `None` value means the property is not created at all.
+    assert!(eval(scope, "obj.b").unwrap().is_undefined());
+    assert!(!eval(scope, r#""b" in obj"#).unwrap().boolean_value(scope));
+    assert_eq!(eval(scope, "obj.c").unwrap().int32_value(scope), Some(2));
+    assert_eq!(
+      eval(scope, "Object.keys(obj).join(',')")
+        .unwrap()
+        .to_rust_string_lossy(scope),
+      "a,c"
+    );
+
+    // Round-trips through `Data`.
+    let data: v8::Local<v8::Data> = templ.into();
+    assert!(data.is_dictionary_template());
+    let back: v8::Local<v8::DictionaryTemplate> = data.try_into().unwrap();
+    assert_eq!(back, templ);
+  }
+}
+
+#[test]
+#[should_panic(expected = "U+00E9")]
+fn dictionary_template_non_ascii_name() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    // Since V8 15.8 the declared names must be ASCII.
+    let _ = v8::DictionaryTemplate::new(scope, &["café"]);
+  }
+}
+
+#[test]
+#[should_panic(expected = "U+1F600")]
+fn dictionary_template_unrepresentable_name() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    // Non-ASCII names cannot be expressed through this V8 API.
+    let _ = v8::DictionaryTemplate::new(scope, &["😀"]);
+  }
+}
+
+#[test]
+fn array_buffer_backing_store_modes() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let zeroed = v8::ArrayBuffer::new_backing_store_with_mode(
+      scope,
+      16,
+      v8::BackingStoreOnFailureMode::ReturnNull,
+    )
+    .unwrap();
+    assert_eq!(zeroed.byte_length(), 16);
+    assert!(zeroed.iter().all(|b| b.get() == 0));
+    assert!(!zeroed.is_shared());
+
+    // SAFETY: every byte is written before anything reads the backing store.
+    let uninit = unsafe {
+      v8::ArrayBuffer::new_backing_store_uninitialized(
+        scope,
+        16,
+        v8::BackingStoreOnFailureMode::ReturnNull,
+      )
+    }
+    .unwrap();
+    assert_eq!(uninit.byte_length(), 16);
+    for byte in uninit.iter() {
+      byte.set(7);
+    }
+    assert!(uninit.iter().all(|b| b.get() == 7));
+
+    // kReturnNull maps to a fallible Rust return rather than an OOM crash.
+    // Asking for more than the maximum is rejected outright, without V8
+    // attempting (and failing) a huge allocation first.
+    assert!(
+      v8::ArrayBuffer::new_backing_store_with_mode(
+        scope,
+        v8::ArrayBuffer::MAX_BYTE_LENGTH + 1,
+        v8::BackingStoreOnFailureMode::ReturnNull,
+      )
+      .is_none()
+    );
+  }
+}
+
+#[test]
+fn shared_array_buffer_backing_store_modes() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let bs = v8::SharedArrayBuffer::new_backing_store_with_mode(
+      scope,
+      8,
+      v8::BackingStoreOnFailureMode::ReturnNull,
+    )
+    .unwrap();
+    assert_eq!(bs.byte_length(), 8);
+    assert!(bs.is_shared());
+    assert!(bs.iter().all(|b| b.get() == 0));
+
+    // SAFETY: every byte is written before anything reads the backing store.
+    let uninit = unsafe {
+      v8::SharedArrayBuffer::new_backing_store_uninitialized(
+        scope,
+        8,
+        v8::BackingStoreOnFailureMode::ReturnNull,
+      )
+    }
+    .unwrap();
+    assert_eq!(uninit.byte_length(), 8);
+    for byte in uninit.iter() {
+      byte.set(3);
+    }
+    assert!(uninit.iter().all(|b| b.get() == 3));
+
+    assert!(
+      v8::SharedArrayBuffer::new_backing_store_with_mode(
+        scope,
+        v8::ArrayBuffer::MAX_BYTE_LENGTH + 1,
+        v8::BackingStoreOnFailureMode::ReturnNull,
+      )
+      .is_none()
+    );
+  }
+}
+
+#[test]
+fn array_buffer_maybe_new() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let ab = v8::ArrayBuffer::maybe_new(scope, 32).unwrap();
+    assert_eq!(ab.byte_length(), 32);
+    assert!(!ab.is_resizable_by_user_javascript());
+    assert!(!ab.is_immutable());
+
+    // SAFETY: every byte is written before the buffer is read or reaches
+    // JavaScript.
+    let uninit =
+      unsafe { v8::ArrayBuffer::maybe_new_uninitialized(scope, 32) }.unwrap();
+    assert_eq!(uninit.byte_length(), 32);
+    for byte in uninit.get_backing_store().iter() {
+      byte.set(0);
+    }
+
+    // `MAX_BYTE_LENGTH` is the largest length V8 accepts at all; anything
+    // beyond it yields `None` instead of an out-of-memory crash.
+    let max = v8::ArrayBuffer::MAX_BYTE_LENGTH;
+    assert!(max > 0);
+    assert_eq!(max, v8::TypedArray::MAX_BYTE_LENGTH);
+    assert!(v8::ArrayBuffer::maybe_new(scope, max + 1).is_none());
+  }
+}
+
+#[test]
+fn array_buffer_resizable_backing_store() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let bs = v8::ArrayBuffer::new_resizable_backing_store(8, 64);
+    assert_eq!(bs.byte_length(), 8);
+    assert_eq!(bs.max_byte_length(), 64);
+    assert!(bs.is_resizable_by_user_javascript());
+
+    let ab = v8::ArrayBuffer::with_backing_store(scope, &bs.make_shared());
+    assert!(ab.is_resizable_by_user_javascript());
+
+    let global = context.global(scope);
+    let key = v8::String::new(scope, "ab").unwrap();
+    global.set(scope, key.into(), ab.into()).unwrap();
+    assert_eq!(
+      eval(scope, "ab.maxByteLength").unwrap().int32_value(scope),
+      Some(64)
+    );
+    eval(scope, "ab.resize(32)").unwrap();
+    assert_eq!(ab.byte_length(), 32);
+
+    // A non-resizable backing store reports its own length as the maximum.
+    let fixed = v8::ArrayBuffer::new_backing_store(scope, 16);
+    assert_eq!(fixed.max_byte_length(), 16);
+    assert!(!fixed.is_resizable_by_user_javascript());
+  }
+}
+
+#[test]
+fn shared_array_buffer_data() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let sab = v8::SharedArrayBuffer::new(scope, 16).unwrap();
+    let data = sab.data().unwrap();
+    let backing_store = sab.get_backing_store();
+    assert_eq!(data, backing_store.data().unwrap());
+
+    backing_store[3].set(7);
+    let byte = unsafe { *data.cast::<u8>().as_ptr().add(3) };
+    assert_eq!(byte, 7);
+  }
+}
+
+#[test]
+fn typed_arrays_over_shared_array_buffer() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let sab = v8::SharedArrayBuffer::new(scope, 64).unwrap();
+
+    let u8a = v8::Uint8Array::new_with_shared_buffer(scope, sab, 0, 8).unwrap();
+    assert_eq!(u8a.byte_length(), 8);
+    assert_eq!(u8a.length(), 8);
+
+    let f64a =
+      v8::Float64Array::new_with_shared_buffer(scope, sab, 8, 4).unwrap();
+    assert_eq!(f64a.byte_length(), 32);
+    assert_eq!(f64a.byte_offset(), 8);
+    assert_eq!(f64a.length(), 4);
+
+    let i32a =
+      v8::Int32Array::new_with_shared_buffer(scope, sab, 40, 4).unwrap();
+    assert_eq!(i32a.length(), 4);
+
+    let big =
+      v8::BigInt64Array::new_with_shared_buffer(scope, sab, 56, 1).unwrap();
+    assert_eq!(big.length(), 1);
+
+    let dv = v8::DataView::new_with_shared_buffer(scope, sab, 16, 16);
+    assert_eq!(dv.byte_offset(), 16);
+    assert_eq!(dv.byte_length(), 16);
+
+    // Writes through the SharedArrayBuffer are visible in the views.
+    let backing_store = sab.get_backing_store();
+    backing_store[0].set(123);
+
+    let global = context.global(scope);
+    let key = v8::String::new(scope, "u8").unwrap();
+    global.set(scope, key.into(), u8a.into()).unwrap();
+    assert_eq!(eval(scope, "u8[0]").unwrap().int32_value(scope), Some(123));
+    assert!(
+      eval(scope, "u8.buffer instanceof SharedArrayBuffer")
+        .unwrap()
+        .boolean_value(scope)
+    );
+  }
+}
+
+#[test]
+fn default_allocator_for_isolate_group() {
+  let _setup_guard = setup::parallel_test();
+  let group = v8::IsolateGroup::get_default();
+  let allocator = v8::new_default_allocator_for_group(&group);
+  // V8 only offers the group-scoped allocator in multi-cage pointer
+  // compression builds, which is exactly when new groups can be created.
+  assert_eq!(
+    allocator.is_some(),
+    v8::IsolateGroup::can_create_new_groups()
+  );
+}
+
+#[test]
+fn cached_data_compatibility_check() {
+  const CODE: &str = "1 + 1";
+  let _setup_guard = setup::parallel_test();
+
+  let code_cache = {
+    let isolate = &mut v8::Isolate::new(Default::default());
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let code = v8::String::new(scope, CODE).unwrap();
+    let mut source = v8::script_compiler::Source::new(code, None);
+    let script = v8::script_compiler::compile_unbound_script(
+      scope,
+      &mut source,
+      v8::script_compiler::CompileOptions::EagerCompile,
+      v8::script_compiler::NoCacheReason::NoReason,
+    )
+    .unwrap();
+    script.create_code_cache().unwrap().to_vec()
+  };
+
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let mut cached_data = v8::CachedData::new(&code_cache);
+  assert_eq!(
+    cached_data.compatibility_check(scope),
+    v8::script_compiler::CompatibilityCheckResult::Success
+  );
+
+  // Garbage does not carry V8's code cache magic number.
+  let mut garbage = v8::CachedData::new(&[0u8; 64]);
+  assert_ne!(
+    garbage.compatibility_check(scope),
+    v8::script_compiler::CompatibilityCheckResult::Success
+  );
+}
+
+#[test]
+fn compile_options_is_valid() {
+  use v8::script_compiler::CompileOptions;
+
+  assert!(CompileOptions::NoCompileOptions.is_valid());
+  assert!(CompileOptions::EagerCompile.is_valid());
+  assert!(CompileOptions::ConsumeCodeCache.is_valid());
+  assert!(CompileOptions::ProduceCompileHints.is_valid());
+  assert!(CompileOptions::ConsumeCompileHints.is_valid());
+  // Producing and consuming a code cache at the same time is not a valid
+  // combination.
+  assert!(
+    !(CompileOptions::ConsumeCodeCache | CompileOptions::EagerCompile)
+      .is_valid()
+  );
+  assert!(
+    !(CompileOptions::ProduceCompileHints
+      | CompileOptions::ConsumeCompileHints)
+      .is_valid()
+  );
+}
+
+#[test]
+fn context_disposed_notification() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let _context = v8::Context::new(scope, Default::default());
+  }
+  isolate.context_disposed_notification(v8::ContextDependants::NoDependants);
+  isolate.context_disposed_notification(v8::ContextDependants::SomeDependants);
+}
+
+#[test]
+fn temporal_host_system_utc_epoch_nanoseconds_callback() {
+  let _setup_guard = setup::parallel_test();
+
+  unsafe extern "C" fn callback(_context: v8::Local<v8::Context>) -> i64 {
+    1_700_000_000_000_000_000
+  }
+
+  let isolate = &mut v8::Isolate::new(Default::default());
+  {
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    context.set_temporal_host_system_utc_epoch_nanoseconds_callback(callback);
+    let scope = &mut v8::ContextScope::new(scope, context);
+
+    let now = eval(scope, "Temporal.Now.instant().epochNanoseconds.toString()")
+      .unwrap()
+      .to_rust_string_lossy(scope);
+    assert_eq!(now, "1700000000000000000");
   }
 }

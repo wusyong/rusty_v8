@@ -12,6 +12,7 @@ third_party/android_ndk
 third_party/android_platform
 third_party/catapult
 third_party/llvm-build
+third_party/llvm-libclang
 third_party/rust-toolchain
 
 # machopo: bindings the build script copies or downloads here, and what
