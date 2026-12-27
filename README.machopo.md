@@ -133,6 +133,10 @@ the prebuilt library: a change to one needs a release.
   `machopo/`, `build.rs`, `Cargo.toml`): see "Releases". `links = "v8"` in
   `Cargo.toml` gives dependents the crate's directory (`DEP_V8_ROOT`), where
   machopo's `bindings` reads V8's sources.
+- **What the library leaves out on macOS is linked** (`build.rs`): the
+  system's libc++abi, which Chromium's libc++ is built over there, and
+  clang's runtime, which V8's code for SME2 calls. Upstream's `build.rs`
+  names neither.
 - **No warnings under machopo's Rust** (`src/isolate.rs`, `tests/build.rs`):
   machopo builds this crate with its own toolchain, newer than
   `rust-toolchain.toml`'s.
