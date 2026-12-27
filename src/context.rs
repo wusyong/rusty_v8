@@ -36,6 +36,12 @@ unsafe extern "C" {
   fn v8__Isolate__GetCurrent() -> *mut RealIsolate;
   fn v8__Context__Global(this: *const Context) -> *const Object;
   fn v8__Context__DetachGlobal(this: *const Context);
+  // machopo: `Context::new_remote`.
+  fn v8__Context__NewRemoteContext(
+    isolate: *mut RealIsolate,
+    templ: *const ObjectTemplate,
+    global_object: *const Value,
+  ) -> *const Object;
   fn v8__Context__GetExtrasBindingObject(this: *const Context)
   -> *const Object;
   fn v8__Context__SetTemporalHostSystemUTCEpochNanosecondsCallback(
@@ -173,6 +179,35 @@ impl Context {
   #[inline(always)]
   pub fn global<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, Object> {
     unsafe { scope.cast_local(|_| v8__Context__Global(self)) }.unwrap()
+  }
+
+  /// machopo: A global proxy backed by no context (V8's
+  /// `Context::NewRemoteContext`): every access to it goes to the access
+  /// check handlers of `global_template`, which must have them
+  /// (`ObjectTemplate::set_access_check_callback_and_handler`).
+  /// `global_object`, the global proxy of a context, is detached from that
+  /// context and is the object returned; a context can later be made with
+  /// the returned object (`ContextOptions::global_object`). Either way the
+  /// proxy's identity is kept (a browser's window proxy as its frame moves
+  /// to another process and back). The object returned wraps nothing: V8
+  /// reinitializes a global proxy given to `Context::new`, but one given
+  /// here keeps what it wrapped, which the glue clears (as Blink's
+  /// `V8DOMWrapper::ClearNativeInfo` does, `Object::Wrap` with null), so
+  /// that the embedder wraps its new window either way. None if V8 threw.
+  pub fn new_remote<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    global_template: Local<ObjectTemplate>,
+    global_object: Option<Local<Value>>,
+  ) -> Option<Local<'s, Object>> {
+    unsafe {
+      scope.cast_local(|sd| {
+        v8__Context__NewRemoteContext(
+          sd.get_isolate_ptr(),
+          &*global_template,
+          global_object.map_or_else(null, |o| &*o as *const _),
+        )
+      })
+    }
   }
 
   /// Detaches this context's global proxy so the global object can be reused
