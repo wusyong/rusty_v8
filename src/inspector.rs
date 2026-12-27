@@ -89,6 +89,10 @@ unsafe extern "C" {
     session: *mut RawV8InspectorSession,
     object_group: StringView,
   );
+  // machopo: `V8InspectorSession::state`.
+  fn v8_inspector__V8InspectorSession__state(
+    session: *mut RawV8InspectorSession,
+  ) -> UniquePtr<StringBuffer>;
   fn v8_inspector__V8InspectorSession__wrapObject(
     session: *mut RawV8InspectorSession,
     context: *const Context,
@@ -155,6 +159,20 @@ unsafe extern "C" {
     humanReadableName: StringView,
     auxData: StringView,
   );
+  // machopo: `contextCreated` with the context's origin.
+  fn v8_inspector__V8Inspector__contextCreatedWithOrigin(
+    this: *mut RawV8Inspector,
+    context: *const Context,
+    contextGroupId: int,
+    humanReadableName: StringView,
+    origin: StringView,
+    auxData: StringView,
+  );
+  // machopo: `resetContextGroup`.
+  fn v8_inspector__V8Inspector__resetContextGroup(
+    this: *mut RawV8Inspector,
+    contextGroupId: int,
+  );
   fn v8_inspector__V8Inspector__contextDestroyed(
     this: *mut RawV8Inspector,
     context: *const Context,
@@ -194,11 +212,30 @@ unsafe extern "C" {
     stack_trace: *mut V8StackTrace,
     script_id: int,
   ) -> u32;
+  // machopo: a promise's rejection handled after it was reported.
+  fn v8_inspector__V8Inspector__exceptionRevoked(
+    this: *mut RawV8Inspector,
+    context: *const Context,
+    exception_id: u32,
+    message: StringView,
+  );
   fn v8_inspector__V8Inspector__createStackTrace(
     this: *mut RawV8Inspector,
     stack_trace: *const StackTrace,
   ) -> *mut V8StackTrace;
   fn v8_inspector__V8StackTrace__DELETE(this: *mut V8StackTrace);
+  // machopo: the stack as script runs, with its async chain.
+  fn v8_inspector__V8Inspector__captureStackTrace(
+    this: *mut RawV8Inspector,
+    full_stack: bool,
+  ) -> *mut V8StackTrace;
+  // machopo: `V8StackTrace::isEmpty`.
+  fn v8_inspector__V8StackTrace__isEmpty(this: *const V8StackTrace) -> bool;
+  // machopo: `V8StackTrace::buildInspectorObject`, in CBOR.
+  fn v8_inspector__V8StackTrace__buildInspectorObject(
+    this: *const V8StackTrace,
+    max_async_depth: int,
+  ) -> *mut CppVecU8;
 }
 
 #[unsafe(no_mangle)]
@@ -243,6 +280,14 @@ unsafe extern "C" fn v8_inspector__V8InspectorClient__BASE__generateUniqueId(
       .imp
       .generate_unique_id()
   }
+}
+
+// machopo: the embedder's clock.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8_inspector__V8InspectorClient__BASE__currentTimeMS(
+  this: *mut RawV8InspectorClient,
+) -> f64 {
+  unsafe { V8InspectorClientHeap::from_raw(this).imp.current_time_ms() }
 }
 
 #[unsafe(no_mangle)]
@@ -590,6 +635,13 @@ pub trait V8InspectorClientImpl {
     0 // 0 = let V8 pick a unique id itself
   }
 
+  /// machopo: ms since the epoch, as `Date.now()` (Blink's
+  /// `ThreadDebuggerCommonImpl::currentTimeMS`): the console's and the
+  /// protocol's times. V8's default answers 0.
+  fn current_time_ms(&self) -> f64 {
+    0.0
+  }
+
   #[allow(clippy::too_many_arguments)]
   fn console_api_message(
     &self,
@@ -821,6 +873,16 @@ impl V8InspectorSession {
         object_group,
       );
     }
+  }
+
+  // machopo: the session's state.
+  /// The session's state (`V8InspectorSession::state`): what its domains
+  /// have on and how they are set, serialized as CBOR, which
+  /// [`V8Inspector::connect`] takes back as `state` for a session that goes
+  /// on where this one was (a new isolate's, for one whose page moved).
+  /// Breakpoints set by URL aren't in it.
+  pub fn state(&self) -> UniquePtr<StringBuffer> {
+    unsafe { v8_inspector__V8InspectorSession__state(self.raw.as_ptr()) }
   }
 
   /// Wraps a V8 value in an Inspector `Runtime.RemoteObject`.
@@ -1318,6 +1380,38 @@ impl V8Inspector {
     }
   }
 
+  // machopo: `context_created` with the context's origin
+  // (`V8ContextInfo::origin`), which DevTools shows a context by.
+  /// [`Self::context_created`], with the context's origin.
+  pub fn context_created_with_origin(
+    &self,
+    context: Local<Context>,
+    context_group_id: i32,
+    human_readable_name: StringView,
+    origin: StringView,
+    aux_data: StringView,
+  ) {
+    unsafe {
+      v8_inspector__V8Inspector__contextCreatedWithOrigin(
+        self.raw(),
+        &*context,
+        context_group_id,
+        human_readable_name,
+        origin,
+        aux_data,
+      );
+    }
+  }
+
+  // machopo: `resetContextGroup`, unbound upstream.
+  /// Every context of the group gone at once, with its console messages
+  /// (`Runtime.executionContextsCleared`).
+  pub fn reset_context_group(&self, context_group_id: i32) {
+    unsafe {
+      v8_inspector__V8Inspector__resetContextGroup(self.raw(), context_group_id)
+    }
+  }
+
   pub fn context_destroyed(&self, context: Local<Context>) {
     crate::handle::assert_locals_in_isolate_of(&self.isolate);
     unsafe {
@@ -1427,6 +1521,25 @@ impl V8Inspector {
     }
   }
 
+  /// machopo: the exception `exception_id` (what [`Self::exception_thrown`]
+  /// returned) is no longer unhandled: a promise's rejection was handled
+  /// after it was reported, as `message` says.
+  pub fn exception_revoked(
+    &self,
+    context: Local<Context>,
+    exception_id: u32,
+    message: StringView,
+  ) {
+    unsafe {
+      v8_inspector__V8Inspector__exceptionRevoked(
+        self.raw(),
+        &*context,
+        exception_id,
+        message,
+      )
+    }
+  }
+
   pub fn create_stack_trace(
     &self,
     stack_trace: Option<Local<StackTrace>>,
@@ -1436,6 +1549,23 @@ impl V8Inspector {
       UniquePtr::from_raw(v8_inspector__V8Inspector__createStackTrace(
         self.raw(),
         stack_trace.map_or(null(), |v| &*v),
+      ))
+    }
+  }
+
+  // machopo: `captureStackTrace`, for DevTools' Network initiators.
+  /// The stack as script runs, with the async chain the inspector keeps
+  /// (`await`s and the async tasks the embedder reports). With `full_stack`
+  /// false, as many frames as a session with `Runtime` enabled asks for, or
+  /// one. Null outside any context group; empty if no script is running.
+  pub fn capture_stack_trace(
+    &self,
+    full_stack: bool,
+  ) -> UniquePtr<V8StackTrace> {
+    unsafe {
+      UniquePtr::from_raw(v8_inspector__V8Inspector__captureStackTrace(
+        self.raw(),
+        full_stack,
       ))
     }
   }
@@ -1451,6 +1581,26 @@ impl Drop for V8Inspector {
 #[derive(Debug)]
 pub struct V8StackTrace {
   _cxx_vtable: CxxVTable,
+}
+
+// machopo: what machopo's DevTools reads of a captured stack.
+impl V8StackTrace {
+  /// No frames: no script was running.
+  pub fn is_empty(&self) -> bool {
+    unsafe { v8_inspector__V8StackTrace__isEmpty(self) }
+  }
+
+  /// The protocol's `Runtime.StackTrace`, in CBOR
+  /// ([`crate::crdtp::cbor_to_json`] makes it JSON), with at most
+  /// `max_async_depth` async parents.
+  pub fn build_inspector_object(&self, max_async_depth: i32) -> Vec<u8> {
+    unsafe {
+      CppVecU8::take_from_raw(v8_inspector__V8StackTrace__buildInspectorObject(
+        self,
+        max_async_depth,
+      ))
+    }
+  }
 }
 
 impl Drop for V8StackTrace {

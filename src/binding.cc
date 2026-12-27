@@ -2893,6 +2893,11 @@ bool v8__Message__IsSharedCrossOrigin(const v8::Message& self) {
 
 bool v8__Message__IsOpaque(const v8::Message& self) { return self.IsOpaque(); }
 
+// machopo: the script's id, which the inspector's `exceptionThrown` takes.
+int v8__Message__GetScriptId(const v8::Message& self) {
+  return self.GetScriptOrigin().ScriptId();
+}
+
 const v8::Value* v8__Exception__RangeError(const v8::String& message) {
   return local_to_ptr(v8::Exception::RangeError(ptr_to_local(&message)));
 }
@@ -4189,6 +4194,26 @@ void v8_inspector__V8Inspector__contextCreated(
   self->contextCreated(info);
 }
 
+// machopo: `contextCreated` with the context's origin (`V8ContextInfo::origin`),
+// which DevTools shows a context by.
+void v8_inspector__V8Inspector__contextCreatedWithOrigin(
+    v8_inspector::V8Inspector* self, const v8::Context& context,
+    int contextGroupId, v8_inspector::StringView humanReadableName,
+    v8_inspector::StringView origin, v8_inspector::StringView auxData) {
+  v8_inspector::V8ContextInfo info(ptr_to_local(&context), contextGroupId,
+                                   humanReadableName);
+  info.origin = origin;
+  info.auxData = auxData;
+  self->contextCreated(info);
+}
+
+// machopo: every context of the group gone at once, and its console messages
+// (`Runtime.executionContextsCleared`), as a page's main frame navigates.
+void v8_inspector__V8Inspector__resetContextGroup(
+    v8_inspector::V8Inspector* self, int contextGroupId) {
+  self->resetContextGroup(contextGroupId);
+}
+
 void v8_inspector__V8Inspector__contextDestroyed(
     v8_inspector::V8Inspector* self, const v8::Context& context) {
   self->contextDestroyed(ptr_to_local(&context));
@@ -4246,6 +4271,13 @@ unsigned v8_inspector__V8Inspector__exceptionThrown(
       script_id);
 }
 
+// machopo: a promise's rejection handled after it was reported.
+void v8_inspector__V8Inspector__exceptionRevoked(
+    v8_inspector::V8Inspector* self, const v8::Context& context,
+    unsigned exception_id, v8_inspector::StringView message) {
+  self->exceptionRevoked(ptr_to_local(&context), exception_id, message);
+}
+
 v8_inspector::V8StackTrace* v8_inspector__V8Inspector__createStackTrace(
     v8_inspector::V8Inspector* self, const v8::StackTrace& stack_trace) {
   std::unique_ptr<v8_inspector::V8StackTrace> u =
@@ -4255,6 +4287,20 @@ v8_inspector::V8StackTrace* v8_inspector__V8Inspector__createStackTrace(
 
 void v8_inspector__V8StackTrace__DELETE(v8_inspector::V8StackTrace* self) {
   delete self;
+}
+
+// machopo: the stack as script runs, with its async chain, as DevTools' Network
+// initiators have it (Blink's `SourceLocation::CaptureStackTraceInternal`).
+// Null outside any context group.
+v8_inspector::V8StackTrace* v8_inspector__V8Inspector__captureStackTrace(
+    v8_inspector::V8Inspector* self, bool full_stack) {
+  return self->captureStackTrace(full_stack).release();
+}
+
+// machopo: whether a captured stack has no frames (no script was running).
+bool v8_inspector__V8StackTrace__isEmpty(
+    const v8_inspector::V8StackTrace& self) {
+  return self.isEmpty();
 }
 
 void v8_inspector__V8InspectorSession__DELETE(
@@ -4271,6 +4317,16 @@ void v8_inspector__V8InspectorSession__releaseObjectGroup(
     v8_inspector::V8InspectorSession* self,
     v8_inspector::StringView object_group) {
   self->releaseObjectGroup(object_group);
+}
+
+// machopo: the session's state (`V8InspectorSession::state`, CBOR), as a
+// buffer of 8-bit characters, for `connect` to take back.
+v8_inspector::StringBuffer* v8_inspector__V8InspectorSession__state(
+    v8_inspector::V8InspectorSession* self) {
+  std::vector<uint8_t> state = self->state();
+  return v8_inspector::StringBuffer::create(
+             v8_inspector::StringView(state.data(), state.size()))
+      .release();
 }
 
 v8_inspector::protocol::Runtime::API::RemoteObject*
@@ -4449,6 +4505,9 @@ v8_inspector::StringBuffer*
 v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(
     v8_inspector::V8InspectorClient* self,
     const v8_inspector::StringView& resource_name_view);
+// machopo: the embedder's clock.
+double v8_inspector__V8InspectorClient__BASE__currentTimeMS(
+    v8_inspector::V8InspectorClient* self);
 
 }  // extern "C"
 
@@ -4510,6 +4569,11 @@ struct v8_inspector__V8InspectorClient__BASE
         v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(
             this, resource_name_view);
     return std::unique_ptr<v8_inspector::StringBuffer>(b);
+  }
+  // machopo: the console's and the protocol's times (`consoleAPICalled`'s
+  // `timestamp`, `console.time`), which are 0 without it.
+  double currentTimeMS() override {
+    return v8_inspector__V8InspectorClient__BASE__currentTimeMS(this);
   }
 };
 
