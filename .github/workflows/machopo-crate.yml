@@ -76,7 +76,7 @@ jobs:
         run: |
           dir=$(sed -n 's/^[0-9]* files of .* in //p' "$RUNNER_TEMP/crate.txt")
           cd "$dir"
-          cargo check --locked --lib --features v8_enable_pointer_compression
+          cargo check --locked --lib --features v8_enable_sandbox
 
       - name: Push the branch and the tag
         run: |

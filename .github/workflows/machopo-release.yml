@@ -30,7 +30,7 @@ jobs:
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
           --verify-tag --title "$GITHUB_REF_NAME"
-          --notes "Prebuilt V8 for machopo, built from $GITHUB_SHA with v8_enable_pointer_compression."
+          --notes "Prebuilt V8 for machopo, built from $GITHUB_SHA with v8_enable_sandbox."
 
   build:
     name: ${{ matrix.variant }} ${{ matrix.target }}
@@ -52,8 +52,8 @@ jobs:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, variant: debug }
     env:
       V8_FROM_SOURCE: 1
-      # build.rs's prebuilt_features_suffix() for v8_enable_pointer_compression.
-      FEATURES_SUFFIX: _ptrcomp
+      # build.rs's prebuilt_features_suffix() for v8_enable_sandbox.
+      FEATURES_SUFFIX: _ptrcomp_sandbox
       # V8 compiles through sccache (build.rs makes it gn's cc_wrapper when
       # it is on the PATH), and its cache is kept between runs: a release
       # that doesn't move the `v8` submodule recompiles little besides the
@@ -158,7 +158,7 @@ jobs:
         run: >-
           cargo build -v --locked --target ${{ matrix.target }}
           ${{ matrix.variant == 'release' && '--release' || '' }}
-          --features v8_enable_pointer_compression
+          --features v8_enable_sandbox
 
       # Prints the hit rate, and lets go of the cache's files before
       # actions/cache saves them.

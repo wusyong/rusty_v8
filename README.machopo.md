@@ -6,7 +6,7 @@
 | Fork | https://github.com/wusyong/rusty_v8 (remote `origin`) |
 | Branch | `machopo`, from upstream's tag `v158.1.0` (`f7258fb7`), with V8 16.0 (Chrome 160) in place of its 15.8 |
 | License | MIT (`LICENSE`); V8 and the other submodules under their own licenses |
-| Used by | machopo's `bindings`, by git, with `v8_enable_pointer_compression`; machopo links the prebuilt library this fork's `machopo-release` workflow attaches to its GitHub Releases |
+| Used by | machopo's `bindings`, by git, with `v8_enable_sandbox`; machopo links the prebuilt library this fork's `machopo-release` workflow attaches to its GitHub Releases |
 
 ## Why a fork
 
@@ -31,7 +31,7 @@ fork's GitHub Releases. Building from source is for working on the fork;
 machopo's `python3 scripts/ci.py v8` does it and says how to link the result.
 
 `.github/workflows/machopo-release.yml` runs when a `machopo-v*` tag is pushed. It
-builds V8 from source with `v8_enable_pointer_compression` and attaches the
+builds V8 from source with `v8_enable_sandbox` and attaches the
 static library (gzipped) and the generated binding to that tag's release,
 under the names `build.rs` looks up:
 
@@ -269,7 +269,7 @@ source has to fetch it by hand, and the Windows SDK that
 2. Here, point the `v8` submodule at it, and the others at what its `DEPS`
    names now: `python3 tools/update_deps.py`.
 3. Build (`python3 scripts/ci.py v8` in machopo), run this fork's tests
-   (`V8_FROM_SOURCE=1 cargo test --features v8_enable_pointer_compression`,
+   (`V8_FROM_SOURCE=1 cargo test --features v8_enable_sandbox`,
    with `--release` and without) and machopo's against it, then release. With
    a debug V8, run `isolate_drop_order` on its own (`-- --skip`): it leaves an
    isolate behind, which V8's check of the snapshot tests' snapshots objects
