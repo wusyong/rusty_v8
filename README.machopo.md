@@ -234,6 +234,13 @@ the prebuilt library: a change to one needs a release.
   headers say through bindgen, and what they don't is written there, with a
   `static_assert` in `binding.cc` that it is V8's (**C++**). Debug builds
   also make V8's own call and compare.
+- **Strings converted from a copy** (`src/string.rs`, `src/machopo.rs`):
+  `String::to_rust_string_lossy` copies the characters out of V8's heap, each
+  read once, and converts the copy. Upstream's sizes its output from the
+  characters and reads them again to write it; with V8's sandbox they may be
+  written in between, and the output, outside of the sandbox, be written past
+  its end. `to_rust_cow_lossy`, `write_utf8_into` and `ValueView`'s own are
+  upstream's still: machopo doesn't call them.
 - **Callbacks with no scope** (`src/context.rs`, `src/cppgc/slot.rs`,
   `src/function.rs`, `src/handle.rs`, `src/machopo.rs`, `src/object.rs`,
   `src/string.rs`): `*_in_callback` versions of what machopo's DOM members
@@ -266,7 +273,10 @@ source has to fetch it by hand, and the Windows SDK that
    with `--release` and without) and machopo's against it, then release. With
    a debug V8, run `isolate_drop_order` on its own (`-- --skip`): it leaves an
    isolate behind, which V8's check of the snapshot tests' snapshots objects
-   to. Upstream's CI runs each test in a process of its own.
+   to. With any, `slots`' `clear_all_context_slots` too: while it makes a
+   snapshot, isolates made at the same time find V8's read-only heap
+   unfinished, and V8 now and then ends the process. Upstream's CI runs each
+   test in a process of its own.
 
 **To another Chrome release's branch**: the same, with `git fetch upstream`
 first and `machopo` rebased onto upstream's newest tag, whose V8 may be older

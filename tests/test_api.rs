@@ -14297,6 +14297,81 @@ fn to_rust_string_lossy_wtf16_simd_path() {
   assert_eq!(s2.to_rust_string_lossy(scope), expected);
 }
 
+// machopo: characters another thread writes while they are converted, as
+// whoever broke V8 may: the string is one of what was there, in UTF-8, and
+// nothing is written past it.
+#[test]
+fn to_rust_string_lossy_of_characters_being_written() {
+  use std::sync::atomic::AtomicBool;
+  use std::sync::atomic::AtomicU16;
+  use std::sync::atomic::Ordering;
+
+  /// Ends the writer as it drops: if a check fails, too.
+  struct Done<'a>(&'a AtomicBool);
+  impl Drop for Done<'_> {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Relaxed);
+    }
+  }
+
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+  let scope = pin!(v8::HandleScope::new(&mut isolate));
+  let mut scope = scope.init();
+  let context = v8::Context::new(&scope, Default::default());
+  let scope = &mut v8::ContextScope::new(&mut scope, context);
+
+  // One-byte ASCII and Latin-1, two-byte ASCII and a lone surrogate: two
+  // characters a unit, or one.
+  for (two_byte, len, values) in [
+    (false, 24, [0x6161, 0xE9E9]),
+    (false, 400, [0x6161, 0xE9E9]),
+    (true, 24, [0x61, 0xD800]),
+    (true, 400, [0x61, 0xD800]),
+  ] {
+    let s = if two_byte {
+      let units = vec![0x4E16; len];
+      v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
+    } else {
+      let bytes = vec![b'a'; len];
+      v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal)
+    }
+    .unwrap();
+    // Nothing collects from here on: the characters stay where they are.
+    let (chars, units) = match v8::ValueView::new(scope, s).data() {
+      v8::ValueViewData::OneByte(bytes) => {
+        (bytes.as_ptr().cast::<AtomicU16>(), bytes.len() / 2)
+      }
+      v8::ValueViewData::TwoByte(units) => (units.as_ptr().cast(), units.len()),
+    };
+    assert!(chars.is_aligned());
+    let chars = unsafe { std::slice::from_raw_parts(chars, units) };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+      threads.spawn(|| {
+        while !done.load(Ordering::Relaxed) {
+          for value in values {
+            for char in chars {
+              char.store(value, Ordering::Relaxed);
+            }
+          }
+        }
+      });
+      let _done = Done(&done);
+      let (mut rounds, mut lengths) = (0, std::collections::HashSet::new());
+      // Until two lengths were seen, for the writer to have run.
+      while rounds < 20_000 || (lengths.len() < 2 && rounds < 20_000_000) {
+        rounds += 1;
+        let text = s.to_rust_string_lossy(scope);
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert_eq!(text.chars().count(), len);
+        lengths.insert(text.len());
+      }
+      assert!(lengths.len() > 1, "{two_byte} {len}: nothing was written");
+    });
+  }
+}
+
 #[test]
 fn string_write_utf8_into() {
   let _setup_guard = setup::parallel_test();

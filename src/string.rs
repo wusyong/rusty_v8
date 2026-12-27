@@ -1211,9 +1211,23 @@ impl String {
     // SAFETY: `self` is a valid V8 string reachable from a handle scope.
     let view = unsafe { ValueView::new_from_ref(scope, self) };
 
+    // machopo: converted from a copy, not where they are: whoever broke V8
+    // may write them meanwhile (V8's sandbox assumes so), and a conversion
+    // that reads them twice, to size its output and then to write it, would
+    // write past it.
     match view.data() {
-      ValueViewData::OneByte(bytes) => onebyte_to_string(bytes),
-      ValueViewData::TwoByte(units) => wtf16_to_string(units),
+      ValueViewData::OneByte(bytes) => {
+        let bytes = crate::machopo::copy_out(bytes);
+        if bytes.is_ascii() {
+          // SAFETY: ASCII is valid UTF-8.
+          unsafe { std::string::String::from_utf8_unchecked(bytes) }
+        } else {
+          latin1_to_string(&bytes)
+        }
+      }
+      ValueViewData::TwoByte(units) => {
+        wtf16_to_string(&crate::machopo::copy_out(units))
+      }
     }
   }
 
@@ -1569,74 +1583,6 @@ fn onebyte_is_ascii(bytes: &[u8]) -> bool {
     return crate::simdutf::validate_ascii(&bytes[head..]);
   }
   bytes.is_ascii()
-}
-
-/// Converts one-byte (Latin-1) string data to an owned
-/// [`std::string::String`].
-///
-/// With `simdutf`, a single `utf8_length_from_latin1` SIMD pass both detects
-/// pure ASCII (result == input length) and yields the exact UTF-8 length for
-/// the Latin-1 case, so an ASCII string is one SIMD scan + a memcpy and a
-/// Latin-1 string is one SIMD scan + one SIMD transcode (down from the previous
-/// `is_ascii` scan + separate length scan + transcode).
-#[inline(always)]
-fn onebyte_to_string(bytes: &[u8]) -> std::string::String {
-  {
-    // For long strings, one `utf8_length_from_latin1` SIMD pass both detects
-    // ASCII and sizes the Latin-1 transcode. For short strings the simdutf FFI
-    // call costs more than std's inline `is_ascii` SWAR loop, so keep the
-    // inline path there (crossover measured near ~128 bytes).
-    // Large strings: fuse detect+transcode into a single `convert_latin1_to_utf8`
-    // pass, over-allocating the 2x worst case up front. Dropping the separate
-    // `utf8_length_from_latin1` pre-scan is a net win only once the input is
-    // large enough to amortize the extra allocation; below this the exact-length
-    // path is cheaper (measured: fusing at ~256 bytes regresses from the 2x
-    // alloc, but wins clearly by a few KB).
-    const ONEBYTE_FUSE_THRESHOLD: usize = 4096;
-    if bytes.len() >= ONEBYTE_FUSE_THRESHOLD {
-      // `saturating_mul` mirrors the `to_rust_cow_lossy` guard; the product is
-      // the max UTF-8 length of Latin-1 input (2 bytes/code point).
-      let cap = bytes.len().saturating_mul(2);
-      let mut buf: Vec<u8> = Vec::with_capacity(cap);
-      // SAFETY: `buf` reserved `cap` bytes == max UTF-8 length of Latin-1 input;
-      // the transcode writes `written` <= `cap` valid UTF-8 bytes.
-      unsafe {
-        let written = transcode_latin1_to_utf8(bytes, buf.as_mut_ptr(), cap);
-        buf.set_len(written);
-      }
-      // TRADEOFF: the returned `String` keeps `capacity == cap == 2 * len` for
-      // its lifetime even though `written` can be as low as `len` (pure ASCII,
-      // the common case). We deliberately do NOT `shrink_to_fit` here: the
-      // realloc + full memcpy it would cost outweighs the single
-      // `utf8_length_from_latin1` pre-scan pass this fused path exists to
-      // avoid, erasing the win. So large one-byte strings trade up to 2x
-      // retained heap for the throughput gain (measured +18% ASCII at >=4 KB).
-      // SAFETY: simdutf produced valid UTF-8.
-      return unsafe { std::string::String::from_utf8_unchecked(buf) };
-    }
-    if bytes.len() >= ONEBYTE_SIMD_THRESHOLD {
-      let utf8_len = crate::simdutf::utf8_length_from_latin1(bytes);
-      if utf8_len == bytes.len() {
-        // Pure ASCII: already valid UTF-8. SAFETY: ASCII is valid UTF-8.
-        return unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned();
-      }
-      let mut buf: Vec<u8> = Vec::with_capacity(utf8_len);
-      // SAFETY: `buf` has capacity `utf8_len`, exactly what the transcode writes.
-      unsafe {
-        let written =
-          transcode_latin1_to_utf8(bytes, buf.as_mut_ptr(), utf8_len);
-        debug_assert_eq!(written, utf8_len);
-        buf.set_len(written);
-        return std::string::String::from_utf8_unchecked(buf);
-      }
-    }
-  }
-  if bytes.is_ascii() {
-    // SAFETY: ASCII is valid UTF-8.
-    unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
-  } else {
-    latin1_to_string(bytes)
-  }
 }
 
 /// Converts Latin-1 bytes to an owned [`std::string::String`].

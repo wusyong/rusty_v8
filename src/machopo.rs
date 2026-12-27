@@ -634,15 +634,19 @@ pub unsafe fn unwrap_receiver(
 /// representation (cons, sliced, external, two-byte), which V8's
 /// `ValueView` reads. Debug builds check it against `ValueView`'s.
 ///
+/// A pointer, not a slice: with V8's sandbox, whoever broke V8 may write them
+/// at any time, from another thread too, so they are to be copied, each read
+/// once, and only the copy looked at.
+///
 /// # Safety
 ///
-/// `string` is `isolate`'s, and no GC runs while the slice lives: a GC may
-/// move the string (or free a thin string's forward).
+/// `string` is `isolate`'s. The characters are there while no GC runs: a GC
+/// may move the string (or free a thin string's forward).
 #[inline(always)]
-pub unsafe fn one_byte_chars<'s>(
+pub unsafe fn one_byte_chars(
   isolate: &Isolate,
-  string: &'s crate::String,
-) -> Option<&'s [u8]> {
+  string: &crate::String,
+) -> Option<*const [u8]> {
   // SAFETY: as `unwrap_inline`'s: a handle's location holds its string's
   // tagged address, whose map (compressed, in its cage) holds its instance
   // type; a string's length follows its map and hash, a sequential one's
@@ -665,7 +669,7 @@ pub unsafe fn one_byte_chars<'s>(
         SEQ_ONE_BYTE_STRING => {
           let length =
             (field(object, STRING_LENGTH_OFFSET) as *const u32).read();
-          break Some(std::slice::from_raw_parts(
+          break Some(std::ptr::slice_from_raw_parts(
             field(object, STRING_HEADER_SIZE) as *const u8,
             length as usize,
           ));
@@ -685,7 +689,10 @@ pub unsafe fn one_byte_chars<'s>(
     // SAFETY: as the caller promises, `string` is `isolate`'s and alive.
     let view = unsafe { crate::ValueView::new_from_ref(isolate, string) };
     match view.data() {
-      crate::ValueViewData::OneByte(bytes) => assert_eq!(chars, bytes),
+      // Where they are, not what: they may be written meanwhile.
+      crate::ValueViewData::OneByte(bytes) => {
+        assert!(chars.is_empty() || std::ptr::eq(chars, bytes))
+      }
       crate::ValueViewData::TwoByte(_) => {
         panic!("a one-byte string read as two-byte")
       }
@@ -695,6 +702,44 @@ pub unsafe fn one_byte_chars<'s>(
   let _ = isolate;
   chars
 }
+
+/// machopo: a copy of `from`, characters in V8's heap, each read once, in
+/// words: volatile, as the compiler may otherwise read `from` again in place
+/// of the copy, and find something else there (`one_byte_chars`).
+pub(crate) fn copy_out<T: Character>(from: &[T]) -> Vec<T> {
+  /// A word read at any address.
+  #[repr(C, packed)]
+  struct Unaligned(u64);
+  const WORD: usize = size_of::<u64>();
+  let per_word = WORD / size_of::<T>();
+  let words = from.len() / per_word;
+  let mut copy = Vec::<T>::with_capacity(from.len());
+  // SAFETY: every read lies in `from` and every write in the capacity, all
+  // of it written then; a word's bytes are characters, of which any is valid.
+  unsafe {
+    let to = copy.as_mut_ptr();
+    for index in 0..words {
+      let word = from
+        .as_ptr()
+        .cast::<Unaligned>()
+        .add(index)
+        .read_volatile()
+        .0;
+      to.cast::<u64>().add(index).write_unaligned(word);
+    }
+    for index in words * per_word..from.len() {
+      to.add(index)
+        .write(from.as_ptr().add(index).read_volatile());
+    }
+    copy.set_len(from.len());
+  }
+  copy
+}
+
+/// A V8 string's character: any bits are one.
+pub(crate) trait Character: Copy {}
+impl Character for u8 {}
+impl Character for u16 {}
 
 /// machopo: `value` as a string if it is one, told as V8's header tells
 /// (`Value::IsString`, inline there: a heap object whose map's instance
