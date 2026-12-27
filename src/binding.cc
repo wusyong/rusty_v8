@@ -5303,17 +5303,21 @@ void cppgc__heap__collect_garbage_for_testing(
   heap->CollectGarbageForTesting(stack_state);
 }
 
-class alignas(16) RustObjButAlign16 : public RustObj {};
+class alignas(16) RustObjButAlign16 : public RustObj {
+ public:
+  using RustObj::RustObj;
+};
 
 RustObj* cppgc__make_garbage_collectable(v8::CppHeap* heap, size_t size,
-                                         size_t alignment) {
+                                         size_t alignment, RustObjInit init,
+                                         void* data) {
   if (alignment <= 8) {
-    return cppgc::MakeGarbageCollected<RustObj>(heap->GetAllocationHandle(),
-                                                cppgc::AdditionalBytes(size));
+    return cppgc::MakeGarbageCollected<RustObj>(
+        heap->GetAllocationHandle(), cppgc::AdditionalBytes(size), init, data);
   }
   if (alignment <= 16) {
     return cppgc::MakeGarbageCollected<RustObjButAlign16>(
-        heap->GetAllocationHandle(), cppgc::AdditionalBytes(size));
+        heap->GetAllocationHandle(), cppgc::AdditionalBytes(size), init, data);
   }
   return nullptr;
 }
