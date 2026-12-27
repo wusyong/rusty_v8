@@ -3787,7 +3787,18 @@ bool v8__Platform__CustomPlatform__BASE__OnRecommitPages(void* context,
 void v8__Platform__CustomPlatform__BASE__OnDecommitPages(void* context,
                                                          void* address,
                                                          size_t length);
+// machopo: every foreground task comes through this one, with the priority
+// of the runner V8 posted it to (`v8::TaskPriority`'s value) and how it was
+// posted; Rust's default hands it to the four `Post*Task` above.
+void v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+    void* context, void* isolate, v8::Task* task, uint8_t priority,
+    bool nestable, bool delayed, double delay_in_seconds);
 }
+
+// machopo: the values Rust's `TaskPriority` takes them by.
+static_assert(static_cast<uint8_t>(v8::TaskPriority::kBestEffort) == 0);
+static_assert(static_cast<uint8_t>(v8::TaskPriority::kUserVisible) == 1);
+static_assert(static_cast<uint8_t>(v8::TaskPriority::kUserBlocking) == 2);
 
 // FFI functions for running and deleting V8 tasks from Rust.
 extern "C" {
@@ -3807,9 +3818,14 @@ void v8__IdleTask__DELETE(v8::IdleTask* task) { delete task; }
 // but tasks are NOT forwarded to it — Rust owns them entirely.
 class CustomTaskRunner final : public v8::TaskRunner {
  public:
+  // machopo: a runner knows the priority V8 asked for it with, and says it
+  // with every task.
   CustomTaskRunner(std::shared_ptr<v8::TaskRunner> wrapped, void* context,
-                   v8::Isolate* isolate)
-      : wrapped_(std::move(wrapped)), context_(context), isolate_(isolate) {}
+                   v8::Isolate* isolate, v8::TaskPriority priority)
+      : wrapped_(std::move(wrapped)),
+        context_(context),
+        isolate_(isolate),
+        priority_(static_cast<uint8_t>(priority)) {}
 
   bool IdleTasksEnabled() override { return wrapped_->IdleTasksEnabled(); }
   bool NonNestableTasksEnabled() const override {
@@ -3822,27 +3838,29 @@ class CustomTaskRunner final : public v8::TaskRunner {
  protected:
   void PostTaskImpl(std::unique_ptr<v8::Task> task,
                     const v8::SourceLocation& location) override {
-    v8__Platform__CustomPlatform__BASE__PostTask(
-        context_, static_cast<void*>(isolate_), task.release());
+    v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        true, false, 0.0);
   }
   void PostNonNestableTaskImpl(std::unique_ptr<v8::Task> task,
                                const v8::SourceLocation& location) override {
-    v8__Platform__CustomPlatform__BASE__PostNonNestableTask(
-        context_, static_cast<void*>(isolate_), task.release());
+    v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        false, false, 0.0);
   }
   void PostDelayedTaskImpl(std::unique_ptr<v8::Task> task,
                            double delay_in_seconds,
                            const v8::SourceLocation& location) override {
-    v8__Platform__CustomPlatform__BASE__PostDelayedTask(
-        context_, static_cast<void*>(isolate_), task.release(),
-        delay_in_seconds > 0 ? delay_in_seconds : 0.0);
+    v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        true, true, delay_in_seconds > 0 ? delay_in_seconds : 0.0);
   }
   void PostNonNestableDelayedTaskImpl(
       std::unique_ptr<v8::Task> task, double delay_in_seconds,
       const v8::SourceLocation& location) override {
-    v8__Platform__CustomPlatform__BASE__PostNonNestableDelayedTask(
-        context_, static_cast<void*>(isolate_), task.release(),
-        delay_in_seconds > 0 ? delay_in_seconds : 0.0);
+    v8__Platform__CustomPlatform__BASE__PostPrioritizedTask(
+        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        false, true, delay_in_seconds > 0 ? delay_in_seconds : 0.0);
   }
   void PostIdleTaskImpl(std::unique_ptr<v8::IdleTask> task,
                         const v8::SourceLocation& location) override {
@@ -3854,6 +3872,7 @@ class CustomTaskRunner final : public v8::TaskRunner {
   std::shared_ptr<v8::TaskRunner> wrapped_;
   void* context_;
   v8::Isolate* isolate_;
+  uint8_t priority_;
 };
 
 // PageAllocator wrapper that delegates to DefaultPlatform's PageAllocator while
@@ -4010,7 +4029,7 @@ class CustomPlatform : private CustomPlatformContext,
       if (runner) return runner;
     }
     auto custom = std::make_shared<CustomTaskRunner>(
-        original, platform_context_, isolate);
+        original, platform_context_, isolate, priority);
     runners_[key] = custom;
     return custom;
   }
