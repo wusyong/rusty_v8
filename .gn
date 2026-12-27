@@ -16,6 +16,10 @@ check_targets = []
 # in the source tree, e.g. for third party source trees.
 secondary_source = "//v8/"
 
+# machopo: only what the library depends on: V8's own tests and tools name
+# targets that aren't in this layout.
+root_patterns = [ "//:rusty_v8" ]
+
 default_args = {
   clang_use_chrome_plugins = false
   is_component_build = false
@@ -24,26 +28,25 @@ default_args = {
   use_sysroot = false
   simple_template_names = false
 
-  # Minimize size of debuginfo in distributed static library.
-  line_tables_only = true
-  no_inline_line_tables = true
-  symbol_level = 1
+  # machopo: no debug information: functions keep their names (the symbol
+  # table), and the library is less than half as large.
+  # `EXTRA_GN_ARGS="symbol_level=1"` for V8's lines in a debugger.
+  symbol_level = 0
   use_debug_fission = false
 
   v8_embedder_string = "-rusty"
 
-  v8_enable_javascript_promise_hooks = true
-  v8_promise_internal_field_count = 1
+  # machopo: V8's defaults, which Chrome's are, for what upstream sets for Deno
+  # and Node and machopo doesn't use: promise hooks in JavaScript, internal
+  # fields in each promise, `ArrayBuffer` and view, and pages a `fork()`
+  # doesn't copy.
   v8_use_external_startup_data = false
 
   v8_imminent_deprecation_warnings = false
 
-  # This flag speeds up the performance of fork/execve on Linux systems for
-  # embedders which use it (like Node.js). It works by marking the pages that
-  # V8 allocates as MADV_DONTFORK. Without MADV_DONTFORK, the Linux kernel
-  # spends a long time manipulating page mappings on fork and exec which the
-  # child process doesn't generally need to access.
-  v8_enable_private_mapping_fork_optimization = true
+  # machopo: V8's own SHA-256 (of a script, for the debugger and code caches), not
+  # BoringSSL's: machopo links aws-lc, whose names are the same.
+  v8_use_openssl = false
 
   # We prefer embedders to bring their own compression
   v8_use_zlib = false
@@ -56,10 +59,6 @@ default_args = {
   # around by the garbage collector but embedders normally want them to have
   # fixed addresses.
   v8_typed_array_max_size_in_heap = 0
-
-  # Historically these always had 2 slots. Keep for compat.
-  v8_array_buffer_internal_field_count = 2
-  v8_array_buffer_view_internal_field_count = 2
 
   # Enable V8 object print for debugging.
   # v8_enable_object_print = true
@@ -94,4 +93,29 @@ default_args = {
 
   # Disable C++ modules - they're not compatible with bindgen
   use_clang_modules = false
+
+  # machopo: V8 turns PartitionAlloc on for non-embedder builds with a shared
+  # pointer compression cage (v8/BUILD.gn), meant for d8. It brings the
+  # allocator shim, which replaces the whole process's malloc; on Windows its
+  # static shim defines malloc/free and clashes with the UCRT's when the
+  # embedder also has C/C++ code (LNK2005). Embedders use the system malloc.
+  v8_enable_partition_alloc = false
+
+  # machopo: build against Chromium's Debian bullseye sysroot instead of the host's
+  # headers (upstream leaves this false). The artifacts machopo ships are linked by
+  # other people, and a host build takes its glibc floor from whatever machine
+  # produced it: built on Fedora 44, the library asks for `__isoc23_strtol` and
+  # the other C23 `strtol` symbols, which glibc added in 2.38, so anything older
+  # (RHEL 9, Ubuntu 22.04, Debian 12) cannot link it. The sysroot pins the floor
+  # at its own glibc 2.31 wherever the build runs. It also carries glib's
+  # pkg-config files, which Chromium's Linux compiler config asks for even
+  # though nothing in V8 uses glib, so a host without them no longer breaks
+  # `gn gen`. Native x86-64 needs the sysroot fetched once -- build.rs only does
+  # that for cross builds:
+  #     python3 build/linux/sysroot_scripts/install-sysroot.py --arch=amd64
+  # Cross and musl builds are unaffected: build/config/sysroot.gni takes the
+  # musl `target_sysroot` branch first, and build.rs already passes
+  # `use_sysroot=true` for the other Linux targets.
+  use_sysroot = true
+
 }

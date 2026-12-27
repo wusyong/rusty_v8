@@ -4992,6 +4992,8 @@ fn context_get_extras_binding_object() {
   }
 }
 
+// machopo: its V8 is built without `v8_enable_javascript_promise_hooks`.
+#[ignore]
 #[test]
 fn context_promise_hooks() {
   let _setup_guard = setup::parallel_test();
@@ -5099,6 +5101,8 @@ fn context_promise_hooks() {
   }
 }
 
+// machopo: its V8 is built without `v8_enable_javascript_promise_hooks`.
+#[ignore]
 #[test]
 fn context_promise_hooks_partial() {
   let _setup_guard = setup::parallel_test();

@@ -235,6 +235,10 @@ fn build_binding() {
     let sdk_path = String::from_utf8(output.stdout).unwrap();
     clang_args.push("-isysroot".to_string());
     clang_args.push(sdk_path.trim().to_string());
+    // machopo: `clang_download`'s.
+    if let Ok(resource_dir) = env::var("RUSTY_V8_BINDGEN_RESOURCE_DIR") {
+      clang_args.push(format!("-resource-dir={resource_dir}"));
+    }
   } else if target_os == "linux" {
     // Add clang resource directory for builtin headers (stddef.h, etc)
     let resource_dir = env::var("RUSTY_V8_BINDGEN_RESOURCE_DIR").ok();
@@ -468,8 +472,6 @@ fn build_v8(is_asan: bool) {
 
   if env::var_os("DISABLE_CLANG").is_some() {
     gn_args.push("is_clang=false".into());
-    // -gline-tables-only is Clang-only
-    gn_args.push("line_tables_only=false".into());
   } else if let Some(clang_base_path) = find_compatible_system_clang() {
     println!("clang_base_path (system): {}", clang_base_path.display());
     gn_args.push(format!("clang_base_path={clang_base_path:?}"));
@@ -502,20 +504,10 @@ fn build_v8(is_asan: bool) {
     gn_args.push(gn_args_env.clone());
   }
 
-  // rusty_v8 ships a single static archive that downstream crates may link
-  // into a shared library (cdylib). On Linux, V8's default "local-exec" TLS
-  // model emits R_X86_64_TPOFF32 relocations against thread-locals such as
-  // `g_current_isolate_`, which lld refuses to place in a `-shared` object,
-  // so any cdylib that links the archive fails to link. Enabling this V8 GN
-  // arg routes the `V8_TLS_USED_IN_LIBRARY` define into both `internal_config`
-  // and the `features` config, switching V8 to the shared-library-safe TLS
-  // path (local-dynamic model + out-of-line accessor) uniformly across V8's
-  // own sources and rusty_v8's bindings.
-  if target_os == "linux"
-    && !gn_args_env.contains("v8_monolithic_for_shared_library")
-  {
-    gn_args.push("v8_monolithic_for_shared_library=true".to_string());
-  }
+  // machopo: upstream sets `v8_monolithic_for_shared_library` on Linux, so
+  // that a cdylib can link the archive. machopo links executables only, and
+  // V8 then reads its thread-locals (the current isolate) in place, as in
+  // Chrome, not through a call.
   // cross-compilation setup
   if target_arch == "aarch64" {
     gn_args.push(r#"target_cpu="arm64""#.to_string());
@@ -1987,6 +1979,23 @@ fn clang_download() -> PathBuf {
     println!("libclang_path (downloaded) {}", libclang_path.display());
     unsafe {
       env::set_var("LIBCLANG_PATH", libclang_path);
+    }
+  }
+
+  // machopo: elsewhere, the one V8's DEPS names for its metagen step
+  // (`download_gcs_dep`), with this Clang's builtin headers, which it comes
+  // without.
+  #[cfg(not(target_os = "windows"))]
+  if env::var_os("LIBCLANG_PATH").is_none() {
+    let libclang_path = env::current_dir()
+      .unwrap()
+      .join("third_party/llvm-libclang/lib");
+    let resource_dir =
+      clang_resource_dir(&clang_base_path.join("bin/clang")).unwrap();
+    println!("libclang_path (downloaded) {}", libclang_path.display());
+    unsafe {
+      env::set_var("LIBCLANG_PATH", libclang_path);
+      env::set_var("RUSTY_V8_BINDGEN_RESOURCE_DIR", resource_dir);
     }
   }
 
