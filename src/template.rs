@@ -128,6 +128,11 @@ unsafe extern "C" {
     values: *const *const Value,
     values_len: usize,
   ) -> *const Object;
+  // machopo: `FunctionTemplate::SetAcceptAnyReceiver`.
+  fn v8__FunctionTemplate__SetAcceptAnyReceiver(
+    this: *const FunctionTemplate,
+    value: bool,
+  );
 
   fn v8__ObjectTemplate__New(
     isolate: *mut RealIsolate,
@@ -187,6 +192,8 @@ unsafe extern "C" {
   );
 
   fn v8__ObjectTemplate__SetImmutableProto(this: *const ObjectTemplate);
+  // machopo: `ObjectTemplate::MarkAsUndetectable`.
+  fn v8__ObjectTemplate__MarkAsUndetectable(this: *const ObjectTemplate);
 
   fn v8__ObjectTemplate__SetCallAsFunctionHandler(
     this: *const ObjectTemplate,
@@ -970,6 +977,18 @@ impl FunctionTemplate {
     unsafe { v8__FunctionTemplate__RemovePrototype(self) };
   }
 
+  // machopo: so an embedder's functions can't be called on an object of a
+  // context its own can't access (Blink's `IDLMemberInstaller` sets it for
+  // every member that isn't [CrossOrigin]).
+  /// Whether a call of the function skips V8's access check of its
+  /// receiver (the default: true). With false, calling it on a global
+  /// proxy whose context the calling one may not access (its security
+  /// token differs) throws, as reading a property of it does.
+  #[inline(always)]
+  pub fn set_accept_any_receiver(&self, value: bool) {
+    unsafe { v8__FunctionTemplate__SetAcceptAnyReceiver(self, value) };
+  }
+
   /// Sets an [accessor property](https://tc39.es/ecma262/#sec-property-attributes)
   /// on the function template (i.e. a static accessor on the constructor).
   ///
@@ -1257,6 +1276,18 @@ impl ObjectTemplate {
     unsafe { v8__ObjectTemplate__SetImmutableProto(self) };
   }
 
+  // machopo: for HTML's `document.all`, whose [[IsHTMLDDA]] V8 implements as an
+  // undetectable object (Blink marks `HTMLAllCollection`'s template so).
+  /// Makes the instances of this template undetectable: `typeof` is
+  /// `"undefined"`, they are `== null` and convert to `false` (ECMAScript's
+  /// [[IsHTMLDDA]]). V8 requires them to be callable as well: set a
+  /// handler with [`set_call_as_function_handler`](Self::set_call_as_function_handler)
+  /// too.
+  #[inline(always)]
+  pub fn mark_as_undetectable(&self) {
+    unsafe { v8__ObjectTemplate__MarkAsUndetectable(self) };
+  }
+
   /// Sets the callback to be used when calling instances created from this
   /// template as a function.
   ///
@@ -1272,6 +1303,25 @@ impl ObjectTemplate {
       v8__ObjectTemplate__SetCallAsFunctionHandler(
         self,
         callback.map_fn_to(),
+        data.map_or_else(null, |p| &*p),
+      );
+    }
+  }
+
+  // machopo: the handler V8's own callback, given the info alone (as
+  // `FunctionTemplate::builder_raw`'s): no scope made for it.
+  /// As [`ObjectTemplate::set_call_as_function_handler`], with a raw
+  /// callback.
+  #[inline(always)]
+  pub fn set_call_as_function_handler_raw(
+    &self,
+    callback: FunctionCallback,
+    data: Option<Local<'_, Value>>,
+  ) {
+    unsafe {
+      v8__ObjectTemplate__SetCallAsFunctionHandler(
+        self,
+        callback,
         data.map_or_else(null, |p| &*p),
       );
     }

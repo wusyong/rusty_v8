@@ -1771,6 +1771,11 @@ void v8__ObjectTemplate__SetImmutableProto(const v8::ObjectTemplate& self) {
   return ptr_to_local(&self)->SetImmutableProto();
 }
 
+// machopo: undetectable instances, for HTML's `document.all` ([[IsHTMLDDA]]).
+void v8__ObjectTemplate__MarkAsUndetectable(const v8::ObjectTemplate& self) {
+  ptr_to_local(&self)->MarkAsUndetectable();
+}
+
 void v8__ObjectTemplate__SetCallAsFunctionHandler(
     const v8::ObjectTemplate& self, v8::FunctionCallback callback,
     const v8::Value* data_or_null) {
@@ -2959,6 +2964,13 @@ const v8::Object* v8__DictionaryTemplate__NewInstance(
   return local_to_ptr(ptr_to_local(&self)->NewInstance(
       ptr_to_local(&context),
       std::span<v8::MaybeLocal<v8::Value>>(vec.data(), vec.size())));
+}
+
+// machopo: whether V8 checks that the receiver may be accessed (Blink sets it
+// for every member that isn't [CrossOrigin]).
+void v8__FunctionTemplate__SetAcceptAnyReceiver(
+    const v8::FunctionTemplate& self, bool value) {
+  ptr_to_local(&self)->SetAcceptAnyReceiver(value);
 }
 
 const v8::ObjectTemplate* v8__FunctionTemplate__PrototypeTemplate(
@@ -5670,3 +5682,6 @@ size_t simdutf__binary_to_base64(const char* input, size_t length, char* output,
 }
 
 }  // extern "C"
+
+// machopo: a getter whose result V8 reads from a private property of its
+// holder once there is one (Blink's [CachedAccessor]; src/machopo.rs).
