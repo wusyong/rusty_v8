@@ -1453,3 +1453,84 @@ impl Drop for EmbedderGraphRegistration {
     }
   }
 }
+
+/// machopo: what gives V8 the memory it needs in its sandbox
+/// (`v8::Allocator`): every `ArrayBuffer`'s bytes, and a few arrays of V8's
+/// own. V8's default is one lock for the process, held while it zeroes.
+#[cfg(feature = "v8_enable_sandbox")]
+#[repr(C)]
+pub struct InSandboxAllocator {
+  /// So many bytes, zeros if the second says so; null when there are none.
+  pub allocate: extern "C" fn(length: usize, zeroed: bool) -> *mut c_void,
+  /// Takes back what `allocate` gave, or null. V8 keeps a few of them in its
+  /// heap, so with its sandbox's assumptions it may be any address.
+  pub free: extern "C" fn(data: *mut c_void),
+  /// Called when `allocate` gave null and V8 can't go on without.
+  pub out_of_memory: extern "C" fn() -> !,
+}
+
+#[cfg(feature = "v8_enable_sandbox")]
+unsafe extern "C" {
+  fn v8__machopo__SetInSandboxAllocator(fns: InSandboxAllocator);
+  fn v8__machopo__ReserveSandboxPages(size: usize, alignment: usize) -> usize;
+  fn v8__machopo__CommitSandboxPages(at: usize, size: usize) -> bool;
+  fn v8__machopo__DecommitSandboxPages(at: usize, size: usize) -> bool;
+}
+
+/// machopo: has V8 take its memory in its sandbox from `allocator`, every
+/// `ArrayBuffer`'s too (`V8::SetInSandboxAllocator`).
+///
+/// # Safety
+///
+/// V8 is initialized, and no isolate was made yet. `allocate` gives memory in
+/// the sandbox (`reserve_sandbox_pages`), aligned to 16 bytes at least, that
+/// can be read and written and is nothing else's until `free` has it. V8 calls
+/// all three on any thread, for as long as the process runs.
+#[cfg(feature = "v8_enable_sandbox")]
+pub unsafe fn set_in_sandbox_allocator(allocator: InSandboxAllocator) {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__SetInSandboxAllocator(allocator) }
+}
+
+/// machopo: reserves `size` bytes of addresses in V8's sandbox, for as long as
+/// the process runs, that can't be read nor written until they are committed.
+/// Both are multiples of 64 KiB, `alignment` a power of two; V8 is initialized.
+/// `None` when the sandbox has no such room.
+#[cfg(feature = "v8_enable_sandbox")]
+pub fn reserve_sandbox_pages(
+  size: usize,
+  alignment: usize,
+) -> Option<NonNull<c_void>> {
+  assert!(size > 0 && size.is_multiple_of(1 << 16));
+  assert!(alignment.is_power_of_two() && alignment >= 1 << 16);
+  // SAFETY: V8's sandbox checks that it is initialized itself.
+  let at = unsafe { v8__machopo__ReserveSandboxPages(size, alignment) };
+  NonNull::new(at as *mut c_void)
+}
+
+/// machopo: makes reserved pages memory, zeros when they were not; `false`
+/// when the system has none.
+///
+/// # Safety
+///
+/// `at` and `size` are whole 64 KiB pages in what `reserve_sandbox_pages`
+/// gave.
+#[cfg(feature = "v8_enable_sandbox")]
+#[must_use]
+pub unsafe fn commit_sandbox_pages(at: NonNull<c_void>, size: usize) -> bool {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__CommitSandboxPages(at.addr().get(), size) }
+}
+
+/// machopo: gives committed pages' memory back to the system; they stay
+/// reserved. `false` when it can't: they are as they were.
+///
+/// # Safety
+///
+/// As `commit_sandbox_pages`, and nothing uses the memory anymore.
+#[cfg(feature = "v8_enable_sandbox")]
+#[must_use]
+pub unsafe fn decommit_sandbox_pages(at: NonNull<c_void>, size: usize) -> bool {
+  // SAFETY: as the caller promises.
+  unsafe { v8__machopo__DecommitSandboxPages(at.addr().get(), size) }
+}

@@ -6288,3 +6288,56 @@ void v8__EmbedderGraph__AddEdge(v8::EmbedderGraph* graph,
 }
 
 }  // extern "C"
+
+// machopo: V8's memory in its sandbox given by the embedder
+// (src/machopo.rs, `set_in_sandbox_allocator`).
+#ifdef V8_ENABLE_SANDBOX
+namespace {
+struct MachopoInSandboxAllocatorFns {
+  void* (*allocate)(size_t length, bool zeroed);
+  void (*free)(void* data);
+  void (*out_of_memory)();
+};
+
+class MachopoInSandboxAllocator final : public v8::Allocator {
+ public:
+  explicit MachopoInSandboxAllocator(MachopoInSandboxAllocatorFns fns)
+      : fns_(fns) {}
+  void* Allocate(size_t size) override { return fns_.allocate(size, true); }
+  void* AllocateUninitialized(size_t size) override {
+    return fns_.allocate(size, false);
+  }
+  void* AllocateUninitializedOrCrash(size_t size) override {
+    void* data = fns_.allocate(size, false);
+    if (!data) fns_.out_of_memory();
+    return data;
+  }
+  void Free(void* data) override { fns_.free(data); }
+
+ private:
+  const MachopoInSandboxAllocatorFns fns_;
+};
+}  // namespace
+
+extern "C" {
+void v8__machopo__SetInSandboxAllocator(MachopoInSandboxAllocatorFns fns) {
+  v8::V8::SetInSandboxAllocator(
+      std::make_shared<MachopoInSandboxAllocator>(fns));
+}
+
+uintptr_t v8__machopo__ReserveSandboxPages(size_t size, size_t alignment) {
+  return v8::V8::GetSandboxAddressSpace()->AllocatePages(
+      v8::VirtualAddressSpace::kNoHint, size, alignment,
+      v8::PagePermissions::kNoAccess);
+}
+
+bool v8__machopo__CommitSandboxPages(uintptr_t at, size_t size) {
+  return v8::V8::GetSandboxAddressSpace()->SetPagePermissions(
+      at, size, v8::PagePermissions::kReadWrite);
+}
+
+bool v8__machopo__DecommitSandboxPages(uintptr_t at, size_t size) {
+  return v8::V8::GetSandboxAddressSpace()->DecommitPages(at, size);
+}
+}  // extern "C"
+#endif  // V8_ENABLE_SANDBOX

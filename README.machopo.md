@@ -195,6 +195,11 @@ the prebuilt library: a change to one needs a release.
   `install_conditional_features`.
 - **Resizable `ArrayBuffer`s** (**C++**): `max_byte_length` of a buffer of
   either kind; `copy_contents` takes a `size_t`, as V8 does.
+- **V8's memory in its sandbox** (**C++**; `src/machopo.rs`,
+  `set_in_sandbox_allocator`; `V8::SetInSandboxAllocator`): machopo's own
+  allocator gives every `ArrayBuffer`'s bytes, as V8's is one lock for the
+  process. With it, the sandbox's pages: reserved, committed and given back
+  (`reserve_sandbox_pages`; `VirtualAddressSpace`).
 - **The inspector** (**C++**; `src/inspector.rs`, `src/exception.rs`): the
   clock, `exception_revoked`, a message's script id, a context's origin,
   `reset_context_group`, the stack as script runs with its async chain
