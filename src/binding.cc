@@ -1745,13 +1745,13 @@ void v8__ObjectTemplate__SetNamedPropertyHandler(
 }
 
 void v8__ObjectTemplate__SetIndexedPropertyHandler(
-    const v8::ObjectTemplate& self, v8::IndexedPropertyGetterCallbackV2 getter,
+    const v8::ObjectTemplate& self, v8::IndexedPropertyGetterCallback getter,
     v8::IndexedPropertySetterCallback setter,
-    v8::IndexedPropertyQueryCallbackV2 query,
-    v8::IndexedPropertyDeleterCallbackV2 deleter,
+    v8::IndexedPropertyQueryCallback query,
+    v8::IndexedPropertyDeleterCallback deleter,
     v8::IndexedPropertyEnumeratorCallback enumerator,
     v8::IndexedPropertyDefinerCallback definer,
-    v8::IndexedPropertyDescriptorCallbackV2 descriptor,
+    v8::IndexedPropertyDescriptorCallback descriptor,
     const v8::Value* data_or_null, v8::PropertyHandlerFlags flags) {
   ptr_to_local(&self)->SetHandler(v8::IndexedPropertyHandlerConfiguration(
       getter, setter, query, deleter, enumerator, definer, descriptor,
@@ -2220,13 +2220,17 @@ const v8::String* v8__Date__ToUTCString(const v8::Date& self) {
   return local_to_ptr(self.ToUTCString());
 }
 
+// machopo: the one tag a pointer given to a fast API call may have
+// (V8's `kFastApiExternalTypeTag`), which V8 checks.
+constexpr v8::ExternalPointerTypeTag kExternalTypeTag =
+    V8_EXTERNAL_POINTER_TAG_COUNT - 1;
+
 const v8::External* v8__External__New(v8::Isolate* isolate, void* value) {
-  return local_to_ptr(
-      v8::External::New(isolate, value, v8::kExternalPointerTypeTagDefault));
+  return local_to_ptr(v8::External::New(isolate, value, kExternalTypeTag));
 }
 
 void* v8__External__Value(const v8::External& self) {
-  return self.Value(v8::kExternalPointerTypeTagDefault);
+  return self.Value(kExternalTypeTag);
 }
 
 const v8::Map* v8__Map__New(v8::Isolate* isolate) {
@@ -2353,13 +2357,15 @@ void v8__BigInt__ToWordsArray(const v8::BigInt& self, int* sign_bit,
   ptr_to_local(&self)->ToWordsArray(sign_bit, word_count, words);
 }
 
-const v8::ArrayBuffer* v8__ArrayBufferView__Buffer(
+// Either kind of buffer: Rust's `ArrayBufferView::buffer` gives a shared one as
+// an `ArrayBuffer`, as V8's `ArrayBufferView::Buffer` did.
+const v8::ArrayBufferBase* v8__ArrayBufferView__Buffer(
     const v8::ArrayBufferView& self) {
-  return local_to_ptr(ptr_to_local(&self)->Buffer());
+  return local_to_ptr(ptr_to_local(&self)->GetBuffer());
 }
 
 const void* v8__ArrayBufferView__Buffer__Data(const v8::ArrayBufferView& self) {
-  return ptr_to_local(&self)->Buffer()->Data();
+  return ptr_to_local(&self)->GetBuffer()->Data();
 }
 
 size_t v8__ArrayBufferView__ByteLength(const v8::ArrayBufferView& self) {
@@ -2569,7 +2575,7 @@ void* v8__Context__GetAlignedPointerFromEmbedderData(
 void v8__Context__SetAlignedPointerInEmbedderData(v8::Context& self, int index,
                                                   void* value,
                                                   v8::EmbedderDataTypeTag tag) {
-  ptr_to_local(&self)->SetAlignedPointerInEmbedderData(index, value, tag);
+  ptr_to_local(&self)->SetAlignedPointerInEmbedderDataV2(index, value, tag);
 }
 
 const v8::Value* v8__Context__GetEmbedderData(const v8::Context& self,
@@ -2579,7 +2585,7 @@ const v8::Value* v8__Context__GetEmbedderData(const v8::Context& self,
 
 void v8__Context__SetEmbedderData(v8::Context& self, int index,
                                   const v8::Value* value) {
-  ptr_to_local(&self)->SetEmbedderData(index, ptr_to_local(value));
+  ptr_to_local(&self)->SetEmbedderDataV3(index, ptr_to_local(value));
 }
 
 const v8::Data* v8__Context__GetDataFromSnapshotOnce(v8::Context& self,
@@ -2981,9 +2987,10 @@ function_callback_info_parts_t v8__FunctionCallbackInfo__GetParts(
   };
 }
 
+// Rust only gives a template a `Value` for its data.
 const v8::Value* v8__FunctionCallbackInfo__Data(
     const v8::FunctionCallbackInfo<v8::Value>& self) {
-  return local_to_ptr(self.Data());
+  return local_to_ptr(self.Data().As<v8::Value>());
 }
 
 const v8::Value* v8__FunctionCallbackInfo__NewTarget(
@@ -3024,7 +3031,7 @@ v8::Isolate* v8__PropertyCallbackInfo__GetIsolate(
 
 const v8::Value* v8__PropertyCallbackInfo__Data(
     const v8::PropertyCallbackInfo<v8::Value>& self) {
-  return local_to_ptr(self.Data());
+  return local_to_ptr(self.Data().As<v8::Value>());
 }
 
 const v8::Object* v8__PropertyCallbackInfo__Holder(
@@ -3050,8 +3057,8 @@ const v8::RegExp* v8__RegExp__New(const v8::Context& context,
       v8::RegExp::New(ptr_to_local(&context), ptr_to_local(&pattern), flags));
 }
 
-const v8::Object* v8__RegExp__Exec(v8::RegExp& self, const v8::Context& context,
-                                   const v8::String& subject) {
+const v8::Value* v8__RegExp__Exec(v8::RegExp& self, const v8::Context& context,
+                                  const v8::String& subject) {
   return maybe_local_to_ptr(
       self.Exec(ptr_to_local(&context), ptr_to_local(&subject)));
 }
@@ -4639,9 +4646,9 @@ bool v8__ModuleCachingInterface__SetCachedCompiledModuleBytes(
   return self.SetCachedCompiledModuleBytes(bytes_span);
 }
 
-const v8::ArrayBuffer* v8__WasmMemoryObject__Buffer(
+const v8::ArrayBufferBase* v8__WasmMemoryObject__Buffer(
     const v8::WasmMemoryObject& self) {
-  return local_to_ptr(ptr_to_local(&self)->Buffer());
+  return local_to_ptr(ptr_to_local(&self)->GetBuffer());
 }
 
 using HeapSnapshotCallback = bool (*)(void*, const char*, size_t);
@@ -5339,6 +5346,7 @@ RustObj* cppgc__Member__Get(cppgc::Member<RustObj>* member) {
   return member->Get();
 }
 
+
 void cppgc__Member__Assign(cppgc::Member<RustObj>* member, RustObj* other) {
   member->operator=(other);
 }
@@ -5393,6 +5401,7 @@ void cppgc__WeakPersistent__Assign(cppgc::WeakPersistent<RustObj>* self,
 RustObj* cppgc__WeakPersistent__Get(cppgc::WeakPersistent<RustObj>* self) {
   return self->Get();
 }
+
 
 }  // extern "C"
 

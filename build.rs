@@ -689,6 +689,7 @@ fn build_v8(is_asan: bool) {
     gn_args.push(r#"target_cpu="x86""#.to_string());
   }
 
+  write_gclient_files();
   let gn_out = run_gn_gen(&gn_args);
   assert!(gn_out.exists());
   assert!(gn_out.join("args.gn").exists());
@@ -771,6 +772,18 @@ fn download_ninja_gn_binaries() {
       env::set_var("NINJA", ninja);
     }
   }
+}
+
+/// machopo: writes what gclient's hooks would into `build` (ignored by its
+/// `.gitignore`), so that `build` can be Chromium's own.
+fn write_gclient_files() {
+  assert!(
+    Command::new(python())
+      .arg("./machopo/gclient_files.py")
+      .status()
+      .unwrap()
+      .success()
+  );
 }
 
 fn download_rust_toolchain() {
@@ -2116,6 +2129,9 @@ fn ninja(gn_out_dir: &Path, maybe_env: Option<NinjaEnv>) -> Command {
     cmd.arg("-j");
     cmd.arg(jobs);
   }
+  // machopo: Cargo's for build scripts; Chromium's bindgen step refuses to
+  // run with it set (bindgen would take it for its own).
+  cmd.env_remove("TARGET");
   // V8's metagen step runs `gn desc` itself and looks for gn only under
   // buildtools/ or on PATH, so put the gn we use first on PATH.
   if let Ok(gn) = env::var("GN")

@@ -1,5 +1,4 @@
 from v8_deps import deps
-import os
 import subprocess
 import sys
 
@@ -14,21 +13,6 @@ def process(name, dep):
     print(name, rev)
 
     run_git(['fetch', 'origin'], cwd=name)
-    if name == 'build':
-        # The build submodule carries rusty_v8-specific patches, so it cannot
-        # be checked out directly at Chromium's revision. Its current commit
-        # must instead contain that revision in its ancestry.
-        result = subprocess.run(
-            ['git', 'merge-base', '--is-ancestor', rev, 'HEAD'],
-            cwd=name,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f'build does not contain Chromium revision {rev}; '
-                'rebase denoland/chromium_build onto it first'
-            )
-        return
-
     run_git(['checkout', '--detach', rev], cwd=name)
 
 failed = []
@@ -40,20 +24,15 @@ with open('.gitmodules') as f:
             name = line.split(" ")[1][1:-3]
             if name in deps:
                 try:
-                    # build may hold a locally rebased checkout, so only
-                    # initialize it when it is missing. CI checks out just
-                    # v8, and git run in an empty submodule directory would
-                    # act on rusty_v8 itself.
-                    if name != 'build' or not os.path.exists(
-                            os.path.join(name, '.git')):
-                        run_git([
-                            'submodule',
-                            'update',
-                            '--init',
-                            '--checkout',
-                            '--',
-                            name,
-                        ])
+                    # machopo: `build` like the others: it is Chromium's own.
+                    run_git([
+                        'submodule',
+                        'update',
+                        '--init',
+                        '--checkout',
+                        '--',
+                        name,
+                    ])
                     process(name, deps[name])
                     names.append(name)
                 except (

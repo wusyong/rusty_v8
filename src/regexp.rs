@@ -1,8 +1,8 @@
 use crate::Context;
 use crate::Local;
-use crate::Object;
 use crate::RegExp;
 use crate::String;
+use crate::Value;
 use crate::scope::PinScope;
 use crate::support::int;
 
@@ -39,7 +39,7 @@ unsafe extern "C" {
     this: *const RegExp,
     context: *const Context,
     subject: *const String,
-  ) -> *const Object;
+  ) -> *const Value;
   fn v8__RegExp__GetSource(this: *const RegExp) -> *const String;
 }
 
@@ -111,12 +111,14 @@ impl RegExp {
     }
   }
 
+  /// The match's array, or `null` when nothing matches. `None` is an
+  /// exception.
   #[inline(always)]
   pub fn exec<'s>(
     &self,
     scope: &PinScope<'s, '_>,
     subject: Local<String>,
-  ) -> Option<Local<'s, Object>> {
+  ) -> Option<Local<'s, Value>> {
     unsafe {
       scope.cast_local(|sd| {
         v8__RegExp__Exec(self, sd.get_current_context(), &*subject)

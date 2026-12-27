@@ -10345,6 +10345,12 @@ fn wasm_streaming_callback() {
   assert!(global.get(scope, name).unwrap().is_null());
 
   ws.finish();
+  // machopo: V8 finishes in a task of its own.
+  while v8::Platform::pump_message_loop(
+    &v8::V8::get_current_platform(),
+    scope,
+    false, // don't block if there are no tasks
+  ) {}
   assert!(!scope.has_pending_background_tasks());
 
   let result = global.get(scope, name).unwrap();
@@ -14569,6 +14575,7 @@ fn test_regexp() {
 
   let subject = v8::String::new(scope, "abbbc").unwrap();
   let result = regexp.exec(scope, subject).unwrap();
+  let result = v8::Local::<v8::Object>::try_from(result).unwrap();
 
   let full = result.get_index(scope, 0).unwrap();
   assert_eq!(full.to_rust_string_lossy(scope), "abbbc");
@@ -17163,14 +17170,15 @@ fn context_tagged_embedder_data() {
   let value_d: u64 = 0x9abc;
   let max_tag = v8::Context::EMBEDDER_DATA_TAG_COUNT - 1;
   unsafe {
+    // machopo: over `value_b`: V8 has no fourth index to give.
     context.set_aligned_pointer_in_embedder_data_with_tag(
-      3,
+      1,
       std::ptr::from_ref(&value_d) as *mut c_void,
       max_tag,
     );
   }
   let actual_d =
-    context.get_aligned_pointer_from_embedder_data_with_tag(3, max_tag);
+    context.get_aligned_pointer_from_embedder_data_with_tag(1, max_tag);
   assert_eq!(unsafe { *actual_d.cast::<u64>() }, value_d);
 
   context.clear_all_slots();

@@ -401,7 +401,8 @@ impl Context {
     }
   }
 
-  /// Sets the embedder data with the given index, growing the data as needed.
+  /// Sets the embedder data with the given index (machopo: 0 to 2: V8 has a
+  /// fixed number, `v8_embedder_data_array_size`, and no longer grows it).
   ///
   /// Note that index 0 currently has a special meaning for Chrome's debugger.
   #[inline(always)]
@@ -434,7 +435,7 @@ impl Context {
   }
 
   /// Sets a 2-byte-aligned native pointer in the embedder data with the given
-  /// index, growing the data as needed.
+  /// index (0 to 2, as for [`Self::set_embedder_data`]).
   ///
   /// This is equivalent to calling
   /// [`set_aligned_pointer_in_embedder_data_with_tag`] with the default tag.
@@ -469,7 +470,7 @@ impl Context {
   }
 
   /// Sets a 2-byte-aligned native pointer in the embedder data with the given
-  /// index, growing the data as needed. The `tag` distinguishes pointers of
+  /// index (as above). The `tag` distinguishes pointers of
   /// different types stored in embedder data; the same tag must be passed to
   /// [`get_aligned_pointer_from_embedder_data_with_tag`] when reading the
   /// value back.

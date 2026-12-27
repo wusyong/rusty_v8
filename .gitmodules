@@ -1,9 +1,11 @@
 [submodule "v8"]
 	path = v8
-	url = https://github.com/denoland/v8.git
+	# machopo: machopo's V8 fork (README.machopo.md).
+	url = https://github.com/wusyong/v8.git
 [submodule "build"]
 	path = build
-	url = https://github.com/denoland/chromium_build.git
+	# machopo: Chromium's own, at the commit V8's DEPS names (README.machopo.md).
+	url = https://chromium.googlesource.com/chromium/src/build.git
 [submodule "tools/clang"]
 	path = tools/clang
 	url = https://chromium.googlesource.com/chromium/src/tools/clang.git
