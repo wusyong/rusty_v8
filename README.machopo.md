@@ -234,6 +234,10 @@ the prebuilt library: a change to one needs a release.
   headers say through bindgen, and what they don't is written there, with a
   `static_assert` in `binding.cc` that it is V8's (**C++**). Debug builds
   also make V8's own call and compare.
+- **A context's slots only if they are there** (`src/context.rs`,
+  `src/isolate.rs`): V8's heap says which annex is a context's. With V8's
+  sandbox it may be written to say one freed with its context, so the isolate
+  keeps the addresses of those alive, and another is none.
 - **Strings converted from a copy** (`src/string.rs`, `src/machopo.rs`):
   `String::to_rust_string_lossy` copies the characters out of V8's heap, each
   read once, and converts the copy. Upstream's sizes its output from the

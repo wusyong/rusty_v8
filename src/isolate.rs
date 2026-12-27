@@ -52,7 +52,9 @@ use std::ffi::CStr;
 use std::any::Any;
 use std::any::TypeId;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::BuildHasher;
@@ -70,6 +72,7 @@ use std::ptr::NonNull;
 use std::ptr::addr_of_mut;
 use std::ptr::drop_in_place;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicPtr;
@@ -1370,6 +1373,10 @@ impl Isolate {
     assert!(prev.is_none());
   }
 
+  pub(crate) fn get_context_annexes(&self) -> &Rc<LiveAnnexes> {
+    &self.get_annex().context_annexes
+  }
+
   pub(crate) fn get_finalizer_map(&self) -> &FinalizerMap {
     &self.get_annex().finalizer_map
   }
@@ -2460,7 +2467,12 @@ pub(crate) struct IsolateAnnex {
   /// attaches a default cppgc heap of its own, so `GetCppHeap()` can't
   /// distinguish; `try_into_shared()` rejects only embedder heaps.
   has_embedder_cpp_heap: bool,
+  /// machopo: the annexes of the isolate's contexts (`Context::get_annex_mut`).
+  context_annexes: Rc<LiveAnnexes>,
 }
+
+/// machopo: the addresses of an isolate's contexts' annexes that are alive.
+pub(crate) type LiveAnnexes = RefCell<HashSet<usize>>;
 
 impl IsolateAnnex {
   fn new(isolate: &Isolate, create_param_allocations: Box<dyn Any>) -> Self {
@@ -2477,6 +2489,7 @@ impl IsolateAnnex {
       global_liveness: NonNull::from(global_liveness),
       live_weak_count: 0,
       has_embedder_cpp_heap: false,
+      context_annexes: Rc::default(),
     }
   }
 

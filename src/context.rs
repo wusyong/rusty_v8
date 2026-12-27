@@ -340,7 +340,15 @@ impl Context {
           Self::EMBEDDER_DATA_TAG_DEFAULT,
         )
       } as *mut ContextAnnex;
-      if !annex_ptr.is_null() {
+      // machopo: which annex is said in V8's heap, by a handle of an entry of
+      // its table of pointers. With V8's sandbox, whoever broke V8 may write
+      // another context's there, and keep the entry past that context and
+      // its annex: only one that is alive is taken.
+      let alive = || {
+        let annexes = isolate.get_context_annexes().borrow();
+        annexes.contains(&annex_ptr.addr())
+      };
+      if !annex_ptr.is_null() && alive() {
         // SAFETY: This reference doesn't outlive the Context, so it can't outlive
         // the annex itself. Also, any mutations or accesses to the annex after
         // its creation require a mutable reference to the context's isolate, but
@@ -360,6 +368,8 @@ impl Context {
       self_weak: Weak::empty(&mut isolate),
     });
     let annex_ptr = Box::into_raw(annex);
+    let annexes = isolate.get_context_annexes().clone();
+    annexes.borrow_mut().insert(annex_ptr.addr());
     unsafe {
       v8__Context__SetAlignedPointerInEmbedderData(
         self,
@@ -392,6 +402,7 @@ impl Context {
           // context's finalizer, we know there are no living references to
           // the annex. And since the finalizer is only called once, the annex
           // can't have been dropped before.
+          annexes.borrow_mut().remove(&annex_ptr.addr());
           let _ = unsafe { Box::from_raw(annex_ptr) };
         }),
       )
@@ -472,6 +483,11 @@ impl Context {
   pub fn clear_all_slots(&self) {
     if let Some(annex_mut) = self.get_annex_mut(false) {
       let annex_ptr = annex_mut as *mut ContextAnnex;
+      let isolate = unsafe {
+        crate::isolate::Isolate::from_raw_ptr(v8__Isolate__GetCurrent())
+      };
+      let annexes = isolate.get_context_annexes();
+      annexes.borrow_mut().remove(&annex_ptr.addr());
       let _ = unsafe { Box::from_raw(annex_ptr) };
       unsafe {
         v8__Context__SetAlignedPointerInEmbedderData(
