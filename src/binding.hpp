@@ -4,6 +4,7 @@
 #include <v8-typed-array.h>
 #include <v8-version-string.h>
 
+#include "machopo_layout.h"  // machopo
 #include "support.h"
 
 /**

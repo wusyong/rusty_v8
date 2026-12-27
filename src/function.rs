@@ -3,6 +3,8 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::ptr::null;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use crate::Array;
 use crate::Boolean;
@@ -204,10 +206,84 @@ impl<'cb, T> ReturnValue<'cb, T> {
 impl<'cb> ReturnValue<'cb, Value> {
   #[inline(always)]
   pub fn from_function_callback_info(info: &'cb FunctionCallbackInfo) -> Self {
-    Self(
-      unsafe { RawReturnValue(v8__FunctionCallbackInfo__GetReturnValue(info)) },
-      PhantomData,
-    )
+    // machopo: the return value's slot, read inline (`frame`).
+    let slot = info.slot(frame::RETURN_VALUE) as usize;
+    debug_assert_eq!(slot, unsafe {
+      v8__FunctionCallbackInfo__GetReturnValue(info)
+    });
+    Self(RawReturnValue(slot), PhantomData)
+  }
+}
+
+// machopo: with pointer compression (and so V8's static roots, which machopo's V8
+// has), the setters V8's header inlines write the return value's slot
+// here too, instead of a C++ call each: a Smi, an object's handle, or one
+// of the static roots (`include/v8-internal.h`'s
+// `EXPORTED_STATIC_ROOTS_PTR_LIST`), into the slot's lower 32 bits as
+// `ReturnValue::SetInternal` does. Debug builds write it V8's way too and
+// check the two are the same.
+#[cfg(feature = "v8_enable_pointer_compression")]
+use crate::binding::{
+  v8__machopo__kEmptyString as EMPTY_STRING, v8__machopo__kFalseValue as FALSE,
+  v8__machopo__kNullValue as NULL, v8__machopo__kTrueValue as TRUE,
+  v8__machopo__kUndefinedValue as UNDEFINED,
+};
+
+/// machopo: the largest Smi.
+#[cfg(feature = "v8_enable_pointer_compression")]
+const SMI_MAX: i64 =
+  (1 << (crate::binding::v8__machopo__kSmiValueSize - 1)) - 1;
+
+#[cfg(feature = "v8_enable_pointer_compression")]
+impl<T> ReturnValue<'_, T> {
+  /// machopo: `ReturnValue::SetInternal`: `value`'s lower 32 bits into the
+  /// slot's, its upper ones (the cage's base) kept, with one store of the
+  /// whole slot. A plain store of the same value LLVM narrows to the lower
+  /// 32 bits (the upper ones are what it read), and the builtin that called
+  /// the callback reads the slot whole as soon as it returns: a narrow store
+  /// then a wide load of it can't forward, and the load waits for the store
+  /// to reach the cache (machopo measured 2.3 ns of a 5.4 ns empty getter on
+  /// x86-64). An atomic store is never narrowed; relaxed, it is a plain
+  /// store (clang compiles V8's own `SetInternal` to the same).
+  #[inline(always)]
+  fn set_internal(&mut self, value: usize) {
+    // SAFETY: the callback's return value slot, an aligned `Address` that
+    // only this thread reads or writes while the callback runs.
+    let slot = unsafe { AtomicUsize::from_ptr(self.0.0 as *mut usize) };
+    let old = slot.load(Ordering::Relaxed);
+    slot.store(
+      (old & !0xffff_ffff) | (value & 0xffff_ffff),
+      Ordering::Relaxed,
+    );
+  }
+
+  /// machopo: writes the slot with `inline`, and in debug builds checks that
+  /// V8's own setter (`ffi`) writes the same.
+  #[inline(always)]
+  fn set_checked(
+    &mut self,
+    inline: impl FnOnce(&mut Self),
+    ffi: impl FnOnce(&mut RawReturnValue),
+  ) {
+    if cfg!(debug_assertions) {
+      let slot = self.0.0 as *mut usize;
+      let before = unsafe { *slot };
+      ffi(&mut self.0);
+      let want = unsafe { *slot };
+      unsafe { *slot = before };
+      inline(self);
+      assert_eq!(unsafe { *slot }, want, "V8's return value written inline");
+    } else {
+      inline(self);
+    }
+  }
+
+  /// machopo: `value` as a Smi, if it is one.
+  #[inline(always)]
+  fn smi(value: i64) -> Option<usize> {
+    (-SMI_MAX - 1..=SMI_MAX)
+      .contains(&value)
+      .then(|| (value << 1) as usize)
   }
 }
 
@@ -224,21 +300,172 @@ where
 {
   #[inline(always)]
   pub fn set(&mut self, value: Local<T>) {
-    unsafe { v8__ReturnValue__Value__Set(&mut self.0, &*value.into()) }
+    let value: Local<Value> = value.into();
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    {
+      // machopo: the handle's object (`frame`, `set_internal`).
+      let object = unsafe { *(&*value as *const Value as *const usize) };
+      self.set_checked(
+        |rv| rv.set_internal(object),
+        |raw| unsafe { v8__ReturnValue__Value__Set(raw, &*value) },
+      );
+    }
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__Set(&mut self.0, &*value)
+    }
+  }
+
+  /// machopo: `ReturnValue::Set(const BasicTracedReference<S>&)`: the object
+  /// `slot` refers to, read from its node, with no local handle made for it
+  /// (`TracedSlot::get` is a C++ call making one); `false`, writing
+  /// nothing, if the slot is empty.
+  ///
+  /// # Safety
+  ///
+  /// As `TracedSlot::get`: on the slot's heap's thread, `isolate` that
+  /// heap's. It takes the isolate, not a scope: none is needed to return
+  /// what has a handle already (in debug builds, and without pointer
+  /// compression, V8's own setter is given a local made in V8's current
+  /// handle scope, a callback's own).
+  #[inline(always)]
+  pub unsafe fn set_traced<S>(
+    &mut self,
+    isolate: &Isolate,
+    slot: &crate::cppgc::TracedSlot<S>,
+  ) -> bool
+  where
+    for<'s> Local<'s, S>: Into<Local<'s, T>>,
+  {
+    // SAFETY: on the heap's thread, as the caller promises.
+    let Some(object) = (unsafe { slot.object_address() }) else {
+      return false;
+    };
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    self.set_checked(
+      |rv| rv.set_internal(object),
+      |raw| unsafe {
+        let value = slot.get_in_current_scope(isolate);
+        assert!(!value.is_null(), "a traced reference set");
+        v8__ReturnValue__Value__Set(raw, value as *const Value)
+      },
+    );
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      let value = slot.get_in_current_scope(isolate);
+      assert!(!value.is_null(), "a traced reference set");
+      v8__ReturnValue__Value__Set(&mut self.0, value as *const Value)
+    }
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    let _ = isolate;
+    true
+  }
+
+  /// machopo: `ReturnValue::Set` of a weak global's object, read from the
+  /// handle's own location, with no local handle made for it (what
+  /// `Weak::to_local` and then `set` cost: a call into V8); `false`,
+  /// writing nothing, if V8 collected the object.
+  ///
+  /// # Panics
+  ///
+  /// If `value` is another isolate's.
+  #[inline(always)]
+  pub fn set_weak<S>(
+    &mut self,
+    isolate: &Isolate,
+    value: &crate::Weak<S>,
+  ) -> bool
+  where
+    for<'s> Local<'s, S>: Into<Local<'s, T>>,
+  {
+    let Some(location) = value.location(isolate) else {
+      return false;
+    };
+    let value = location.as_ptr() as *const Value;
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    {
+      // SAFETY: the location of a live weak global (V8 empties it before it
+      // collects the object), holding the object as a local's does.
+      let object = unsafe { *(value as *const usize) };
+      self.set_checked(
+        |rv| rv.set_internal(object),
+        |raw| unsafe { v8__ReturnValue__Value__Set(raw, value) },
+      );
+    }
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__Set(&mut self.0, value)
+    }
+    true
+  }
+
+  /// machopo: `ReturnValue::Set(const Global<S>&)`: `value`'s object, read
+  /// from the global's own slot, with no local handle made for it (what
+  /// `Local::new` and then `set` cost: a call into V8).
+  ///
+  /// # Panics
+  ///
+  /// If `value` is another isolate's.
+  #[inline(always)]
+  pub fn set_global<S>(
+    &mut self,
+    isolate: &mut Isolate,
+    value: &crate::Global<S>,
+  ) where
+    for<'s> Local<'s, S>: Into<Local<'s, T>>,
+  {
+    // SAFETY: the global is alive (borrowed), of `isolate` (checked by
+    // `open`); its slot holds the object as a local's does.
+    let value = unsafe { value.open(isolate) } as *const S as *const Value;
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    {
+      // machopo: the slot's object, as `set` reads a local's.
+      let object = unsafe { *(value as *const usize) };
+      self.set_checked(
+        |rv| rv.set_internal(object),
+        |raw| unsafe { v8__ReturnValue__Value__Set(raw, value) },
+      );
+    }
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__Set(&mut self.0, value)
+    }
   }
 
   #[inline(always)]
   pub fn set_bool(&mut self, value: bool) {
-    unsafe { v8__ReturnValue__Value__Set__Bool(&mut self.0, value) }
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    self.set_checked(
+      |rv| rv.set_internal(if value { TRUE } else { FALSE }),
+      |raw| unsafe { v8__ReturnValue__Value__Set__Bool(raw, value) },
+    );
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__Set__Bool(&mut self.0, value)
+    }
   }
 
   #[inline(always)]
   pub fn set_int32(&mut self, value: i32) {
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    if let Some(smi) = Self::smi(i64::from(value)) {
+      return self.set_checked(
+        |rv| rv.set_internal(smi),
+        |raw| unsafe { v8__ReturnValue__Value__Set__Int32(raw, value) },
+      );
+    }
     unsafe { v8__ReturnValue__Value__Set__Int32(&mut self.0, value) }
   }
 
   #[inline(always)]
   pub fn set_uint32(&mut self, value: u32) {
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    if let Some(smi) = Self::smi(i64::from(value)) {
+      return self.set_checked(
+        |rv| rv.set_internal(smi),
+        |raw| unsafe { v8__ReturnValue__Value__Set__Uint32(raw, value) },
+      );
+    }
     unsafe { v8__ReturnValue__Value__Set__Uint32(&mut self.0, value) }
   }
 
@@ -249,17 +476,41 @@ where
 
   #[inline(always)]
   pub fn set_null(&mut self) {
-    unsafe { v8__ReturnValue__Value__SetNull(&mut self.0) }
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    self.set_checked(
+      |rv| rv.set_internal(NULL),
+      |raw| unsafe { v8__ReturnValue__Value__SetNull(raw) },
+    );
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__SetNull(&mut self.0)
+    }
   }
 
   #[inline(always)]
   pub fn set_undefined(&mut self) {
-    unsafe { v8__ReturnValue__Value__SetUndefined(&mut self.0) }
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    self.set_checked(
+      |rv| rv.set_internal(UNDEFINED),
+      |raw| unsafe { v8__ReturnValue__Value__SetUndefined(raw) },
+    );
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__SetUndefined(&mut self.0)
+    }
   }
 
   #[inline(always)]
   pub fn set_empty_string(&mut self) {
-    unsafe { v8__ReturnValue__Value__SetEmptyString(&mut self.0) }
+    #[cfg(feature = "v8_enable_pointer_compression")]
+    self.set_checked(
+      |rv| rv.set_internal(EMPTY_STRING),
+      |raw| unsafe { v8__ReturnValue__Value__SetEmptyString(raw) },
+    );
+    #[cfg(not(feature = "v8_enable_pointer_compression"))]
+    unsafe {
+      v8__ReturnValue__Value__SetEmptyString(&mut self.0)
+    }
   }
 
   /// Getter. Creates a new Local<> so it comes with a certain performance
@@ -295,10 +546,52 @@ pub struct FunctionCallbackInfoParts<'cb> {
   pub length: int,
 }
 
+// machopo: V8's `FunctionCallbackInfo` is the callback's frame's slots
+// (`values_`, `include/v8-function-callback.h`), which V8's header reads
+// inline; reading them here spares a C++ call each (the isolate, the
+// receiver, the return value's slot, the arguments' count and each
+// argument). Debug builds check each read against V8's own.
+mod frame {
+  pub(super) use crate::binding::{
+    v8__machopo__kArgcIndex as ARGC,
+    v8__machopo__kFirstJSArgumentIndex as FIRST_ARGUMENT,
+    v8__machopo__kIsolateIndex as ISOLATE,
+    v8__machopo__kReceiverIndex as RECEIVER,
+    v8__machopo__kReturnValueIndex as RETURN_VALUE,
+  };
+}
+
 impl FunctionCallbackInfo {
+  /// machopo: the frame's slot at `index` (`frame`).
+  #[inline(always)]
+  fn slot(&self, index: isize) -> *mut usize {
+    (self as *const Self as *mut usize).wrapping_offset(index)
+  }
+
   #[inline(always)]
   pub(crate) fn get_isolate_ptr(&self) -> *mut RealIsolate {
-    unsafe { v8__FunctionCallbackInfo__GetIsolate(self) }
+    // machopo: read inline (`frame`).
+    let isolate = unsafe { *self.slot(frame::ISOLATE) } as *mut RealIsolate;
+    debug_assert_eq!(isolate, unsafe {
+      v8__FunctionCallbackInfo__GetIsolate(self)
+    });
+    isolate
+  }
+
+  /// machopo: where the callback's frame holds its isolate's pointer
+  /// (`frame`), which an [`Isolate`] is (transparent): the isolate with no
+  /// scope made, for a callback that needs none (`CallbackScope::new`
+  /// reads the same slot). Valid while the callback runs; a reference made
+  /// of it is the caller's to keep unique.
+  #[inline(always)]
+  pub fn isolate(&self) -> std::ptr::NonNull<Isolate> {
+    debug_assert_eq!(unsafe { *self.slot(frame::ISOLATE) }, unsafe {
+      v8__FunctionCallbackInfo__GetIsolate(self) as usize
+    });
+    // SAFETY: a slot of the frame, never null.
+    unsafe {
+      std::ptr::NonNull::new_unchecked(self.slot(frame::ISOLATE).cast())
+    }
   }
 
   /// Returns the common callback entry values with a single C++ shim call.
@@ -326,11 +619,12 @@ impl FunctionCallbackInfo {
 
   #[inline(always)]
   pub(crate) fn this(&self) -> Local<'_, Object> {
-    unsafe {
-      let ptr = v8__FunctionCallbackInfo__This(self);
-      let nn = NonNull::new_unchecked(ptr as *mut _);
-      Local::from_non_null(nn)
-    }
+    // machopo: the receiver's slot, read inline (`frame`).
+    let ptr = self.slot(frame::RECEIVER) as *mut Object;
+    debug_assert_eq!(ptr as *const Object, unsafe {
+      v8__FunctionCallbackInfo__This(self)
+    });
+    unsafe { Local::from_non_null(NonNull::new_unchecked(ptr)) }
   }
 
   #[inline]
@@ -349,11 +643,23 @@ impl FunctionCallbackInfo {
 
   #[inline(always)]
   pub(crate) fn length(&self) -> int {
-    unsafe { v8__FunctionCallbackInfo__Length(self) }
+    // machopo: read inline (`frame`).
+    let length = unsafe { *self.slot(frame::ARGC) } as int;
+    debug_assert_eq!(length, unsafe { v8__FunctionCallbackInfo__Length(self) });
+    length
   }
 
   #[inline(always)]
   pub(crate) fn get(&self, index: int) -> Local<'_, Value> {
+    // machopo: an argument there is, read inline (`frame`); past them,
+    // `undefined`, V8's.
+    if (0..self.length()).contains(&index) {
+      let ptr = self.slot(frame::FIRST_ARGUMENT + index as isize) as *mut Value;
+      debug_assert_eq!(ptr as *const Value, unsafe {
+        v8__FunctionCallbackInfo__Get(self, index)
+      });
+      return unsafe { Local::from_non_null(NonNull::new_unchecked(ptr)) };
+    }
     unsafe {
       let ptr = v8__FunctionCallbackInfo__Get(self, index);
       let nn = NonNull::new_unchecked(ptr as *mut Value);
@@ -376,6 +682,24 @@ impl<T> PropertyCallbackInfo<T> {
   #[inline(always)]
   pub(crate) fn get_isolate_ptr(&self) -> *mut RealIsolate {
     unsafe { v8__PropertyCallbackInfo__GetIsolate(&self.0) }
+  }
+
+  /// machopo: the callback's isolate with no scope made (an [`Isolate`] is
+  /// its pointer, which V8's own accessor reads from the info): for a raw
+  /// interceptor callback (`getter_raw`) that needs no scope, as
+  /// `FunctionCallbackInfo::isolate` is for a function's. The caller
+  /// keeps a reference made of it the only one in use.
+  #[inline(always)]
+  pub fn isolate(&self) -> Isolate {
+    // SAFETY: a callback's info's isolate is never null.
+    unsafe { Isolate::from_raw_ptr_unchecked(self.get_isolate_ptr()) }
+  }
+
+  /// machopo: the info's holder and data, for a raw interceptor callback
+  /// (rusty_v8's own trampolines make them).
+  #[inline(always)]
+  pub fn arguments(&self) -> PropertyCallbackArguments<'_> {
+    PropertyCallbackArguments::from_property_callback_info(self)
   }
 }
 

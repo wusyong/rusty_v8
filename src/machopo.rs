@@ -39,6 +39,31 @@ use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 
+// V8's layout, from its headers (`machopo_layout.h`): what is read in place.
+use crate::binding::{
+  v8__machopo__kCageAlignment as CAGE_ALIGNMENT,
+  v8__machopo__kCppHeapPointerIndexShift as INDEX_SHIFT,
+  v8__machopo__kCppHeapPointerPayloadShift as PAYLOAD_SHIFT,
+  v8__machopo__kCppHeapPointerTagShift as TAG_SHIFT,
+  v8__machopo__kFirstJSApiObjectType as FIRST_JS_API_OBJECT_TYPE,
+  v8__machopo__kFirstNonstringType as FIRST_NONSTRING_TYPE,
+  v8__machopo__kHashNotComputedMask as HASH_NOT_COMPUTED,
+  v8__machopo__kHeapObjectTag as HEAP_OBJECT_TAG,
+  v8__machopo__kIsNotInternalizedMask as NOT_INTERNALIZED,
+  v8__machopo__kIsolateCppHeapPointerTableOffset as CPP_HEAP_POINTER_TABLE_OFFSET,
+  v8__machopo__kJSObjectHeaderSize as JS_OBJECT_HEADER_SIZE,
+  v8__machopo__kJSSpecialApiObjectType as JS_SPECIAL_API_OBJECT_TYPE,
+  v8__machopo__kLastJSApiObjectType as LAST_JS_API_OBJECT_TYPE,
+  v8__machopo__kMapInstanceTypeOffset as MAP_INSTANCE_TYPE_OFFSET,
+  v8__machopo__kNameHashOffset as NAME_HASH_OFFSET,
+  v8__machopo__kSeqOneByteStringTag as SEQ_ONE_BYTE_STRING,
+  v8__machopo__kSmiShift as SMI_SHIFT,
+  v8__machopo__kStringHeaderSize as STRING_HEADER_SIZE,
+  v8__machopo__kStringLengthOffset as STRING_LENGTH_OFFSET,
+  v8__machopo__kStringRepresentationAndEncodingMask as STRING_REPRESENTATION_AND_ENCODING,
+  v8__machopo__kStringRepresentationMask as STRING_REPRESENTATION,
+  v8__machopo__kThinStringTag as THIN_STRING,
+};
 use crate::cppgc::{Heap, TracedSlot};
 use crate::isolate::RealIsolate;
 use crate::support::Opaque;
@@ -478,10 +503,279 @@ pub fn unwrap(
   wrapper: Local<Object>,
   tag: u16,
 ) -> Option<NonNull<c_void>> {
-  // SAFETY: the isolate, on its thread, and its handle.
-  NonNull::new(unsafe {
-    v8__machopo__Unwrap(isolate.as_real_ptr(), &*wrapper, tag)
-  })
+  // machopo: an API wrapper (every wrapper made from a template) read here, as
+  // V8's header inlines `Object::Unwrap`, not a C++ call: a getter's whole
+  // floor is a few of those. Debug builds check it against the glue's.
+  let object = match unsafe { unwrap_inline(isolate, wrapper, tag) } {
+    Some(object) => object,
+    // Another object (V8 checks what it is).
+    None => NonNull::new(unsafe {
+      v8__machopo__Unwrap(isolate.as_real_ptr(), &*wrapper, tag)
+    }),
+  };
+  debug_assert_eq!(object, unsafe {
+    NonNull::new(v8__machopo__Unwrap(isolate.as_real_ptr(), &*wrapper, tag))
+  });
+  object
+}
+
+/// `wrapper`'s object if it is an API wrapper, read as V8's header reads
+/// it (`Internals::CanHaveInternalField`, `internal::ReadCppHeapPointerField`):
+/// its map's instance type checked, then its `CppHeapPointerHandle`, the
+/// isolate's table's entry, the entry's tag (`object_of`). `None` for
+/// another object (`Some(None)` for an API wrapper of no object of `tag`'s).
+///
+/// # Safety
+///
+/// `isolate` is `wrapper`'s, on its thread.
+#[inline(always)]
+unsafe fn unwrap_inline(
+  isolate: &Isolate,
+  wrapper: Local<Object>,
+  tag: u16,
+) -> Option<Option<NonNull<c_void>>> {
+  // SAFETY: a handle's location holds its heap object's tagged address,
+  // whose map (compressed, in its cage) holds its instance type.
+  unsafe {
+    let object = *(&*wrapper as *const Object).cast::<usize>();
+    let map = (object & !(CAGE_ALIGNMENT - 1))
+      + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
+    let instance_type =
+      ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET) as *const u16).read();
+    if instance_type != JS_SPECIAL_API_OBJECT_TYPE
+      && !(FIRST_JS_API_OBJECT_TYPE..=LAST_JS_API_OBJECT_TYPE)
+        .contains(&instance_type)
+    {
+      return None;
+    }
+    Some(object_of(isolate, object, tag))
+  }
+}
+
+/// The object of `tag`'s the API wrapper at tagged address `object` holds:
+/// its `CppHeapPointerHandle` (after its header), the isolate's table's
+/// entry for it, the entry's tag compared.
+///
+/// # Safety
+///
+/// `isolate` is the wrapper's, on its thread, and `object` is an API
+/// wrapper's address (one of the instance types `unwrap_inline` checks).
+#[inline(always)]
+unsafe fn object_of(
+  isolate: &Isolate,
+  object: usize,
+  tag: u16,
+) -> Option<NonNull<c_void>> {
+  // SAFETY: an API wrapper's handle field follows its header, and the
+  // isolate's table holds its entry, read atomically as V8 does.
+  let entry = unsafe {
+    let handle =
+      ((object - HEAP_OBJECT_TAG + JS_OBJECT_HEADER_SIZE) as *const u32).read();
+    let table = *(isolate.as_real_ptr() as *const u8)
+      .add(CPP_HEAP_POINTER_TABLE_OFFSET)
+      .cast::<*const std::sync::atomic::AtomicUsize>();
+    (*table.add((handle >> INDEX_SHIFT) as usize))
+      .load(std::sync::atomic::Ordering::Relaxed)
+  };
+  // The tag in the low 16 bits, shifted by one over the marking bit
+  // (masked off: one comparison, whichever the bit is); the null handle's
+  // entry, all zeros, fails it.
+  let actual = u32::from(entry as u16) & !1;
+  let first = u32::from(tag) << TAG_SHIFT;
+  if actual == first {
+    NonNull::new((entry >> PAYLOAD_SHIFT) as *mut c_void)
+  } else {
+    None
+  }
+}
+
+/// machopo: [`unwrap`] of a call's receiver that V8's signature checked: an
+/// object of a `FunctionTemplate`'s, or a global proxy whose global is one
+/// (V8's `IsCompatibleReceiver`), so a `JSAPIObjectWithEmbedderSlots` or a
+/// `JSSpecialObject`, whose handle follows the header alike: its map isn't
+/// read again (V8's header's `Object::Unwrap` doesn't read it either). Its
+/// handle, the table's entry and the entry's tag are, as [`unwrap`]'s: a
+/// wrapper wrapping nothing yet, or another tag's object, gives `None`.
+/// Debug builds check it against the glue's.
+///
+/// # Safety
+///
+/// `wrapper` is a receiver that a callback's `Signature` checked (or an
+/// interceptor's holder, an object of its template's), in a V8 without its
+/// sandbox (with it, an object's fields are no witness to what it is:
+/// there is no such function then, so its callers don't build).
+#[cfg(not(feature = "v8_enable_sandbox"))]
+#[inline(always)]
+pub unsafe fn unwrap_receiver(
+  isolate: &mut Isolate,
+  wrapper: Local<Object>,
+  tag: u16,
+) -> Option<NonNull<c_void>> {
+  // SAFETY: the isolate, on its thread, and its handle of an API wrapper,
+  // as the caller promises.
+  let object = unsafe {
+    object_of(isolate, *(&*wrapper as *const Object).cast::<usize>(), tag)
+  };
+  debug_assert_eq!(object, unsafe {
+    NonNull::new(v8__machopo__Unwrap(isolate.as_real_ptr(), &*wrapper, tag))
+  });
+  object
+}
+
+/// machopo: `string`'s characters if it is a sequential one-byte string, or a
+/// thin one (an internalized string's forward) to one, read in place as
+/// V8's header reads a string's fields (`Internals::kStringResourceOffset`
+/// is the first byte past the header): the map's instance type, the length
+/// after the hash, the characters after the length. `None` for another
+/// representation (cons, sliced, external, two-byte), which V8's
+/// `ValueView` reads. Debug builds check it against `ValueView`'s.
+///
+/// # Safety
+///
+/// `string` is `isolate`'s, and no GC runs while the slice lives: a GC may
+/// move the string (or free a thin string's forward).
+#[inline(always)]
+pub unsafe fn one_byte_chars<'s>(
+  isolate: &Isolate,
+  string: &'s crate::String,
+) -> Option<&'s [u8]> {
+  // SAFETY: as `unwrap_inline`'s: a handle's location holds its string's
+  // tagged address, whose map (compressed, in its cage) holds its instance
+  // type; a string's length follows its map and hash, a sequential one's
+  // characters its length, a thin one's forward (compressed) its length.
+  let chars = unsafe {
+    let mut object = *(string as *const crate::String).cast::<usize>();
+    let cage = object & !(CAGE_ALIGNMENT - 1);
+    let field =
+      |object: usize, offset: usize| object - HEAP_OBJECT_TAG + offset;
+    let mut forwarded = false;
+    loop {
+      let map = cage + (field(object, 0) as *const u32).read() as usize;
+      let instance_type = ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET)
+        as *const u16)
+        .read();
+      if instance_type >= FIRST_NONSTRING_TYPE {
+        break None;
+      }
+      match instance_type & STRING_REPRESENTATION_AND_ENCODING {
+        SEQ_ONE_BYTE_STRING => {
+          let length =
+            (field(object, STRING_LENGTH_OFFSET) as *const u32).read();
+          break Some(std::slice::from_raw_parts(
+            field(object, STRING_HEADER_SIZE) as *const u8,
+            length as usize,
+          ));
+        }
+        // An internalized string's forward is never another forward.
+        tag if tag & STRING_REPRESENTATION == THIN_STRING && !forwarded => {
+          forwarded = true;
+          object = cage
+            + (field(object, STRING_HEADER_SIZE) as *const u32).read() as usize;
+        }
+        _ => break None,
+      }
+    }
+  };
+  #[cfg(debug_assertions)]
+  if let Some(chars) = chars {
+    // SAFETY: as the caller promises, `string` is `isolate`'s and alive.
+    let view = unsafe { crate::ValueView::new_from_ref(isolate, string) };
+    match view.data() {
+      crate::ValueViewData::OneByte(bytes) => assert_eq!(chars, bytes),
+      crate::ValueViewData::TwoByte(_) => {
+        panic!("a one-byte string read as two-byte")
+      }
+    }
+  }
+  #[cfg(not(debug_assertions))]
+  let _ = isolate;
+  chars
+}
+
+/// machopo: `value` as a string if it is one, told as V8's header tells
+/// (`Value::IsString`, inline there: a heap object whose map's instance
+/// type is below `Internals::kFirstNonstringType`), with no call into V8.
+/// Debug builds check it against V8's own call.
+#[inline(always)]
+pub fn as_string<'s>(
+  value: Local<'s, Value>,
+) -> Option<Local<'s, crate::String>> {
+  // SAFETY: as `unwrap_inline`'s: a handle's location holds its value's
+  // tagged address (a small integer's low bit is clear), whose map
+  // (compressed, in its cage) holds its instance type.
+  let is_string = unsafe {
+    let object = *(&*value as *const Value).cast::<usize>();
+    object & HEAP_OBJECT_TAG != 0 && {
+      let cage = object & !(CAGE_ALIGNMENT - 1);
+      let map =
+        cage + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
+      let instance_type = ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET)
+        as *const u16)
+        .read();
+      instance_type < FIRST_NONSTRING_TYPE
+    }
+  };
+  debug_assert_eq!(is_string, value.is_string());
+  // SAFETY: a string, checked above.
+  is_string.then(|| unsafe { Local::cast_unchecked(value) })
+}
+
+/// machopo: an internalized string's hash field, none for a string that
+/// isn't internalized. An internalized string is the one object of its
+/// characters in the isolate (`StringTable`), so two that are the same
+/// object are the same string, and V8 computed its hash as it interned it
+/// (`Name::raw_hash_field`, the 32 bits after the map: the hash, or an
+/// array index's value, with `Name::kHashNotComputedMask` clear;
+/// `kIsNotInternalizedMask` of the map's instance type,
+/// `src/objects/instance-type.h`). Read in place, with no call into V8.
+#[inline(always)]
+pub fn internalized_hash(string: Local<'_, crate::String>) -> Option<u32> {
+  // SAFETY: as `as_string`'s: a handle's location holds its value's tagged
+  // address, a string's (a heap object's), whose map holds its instance
+  // type and whose second word is its hash field.
+  unsafe {
+    let object = *(&*string as *const crate::String).cast::<usize>();
+    let cage = object & !(CAGE_ALIGNMENT - 1);
+    let map = cage + ((object - HEAP_OBJECT_TAG) as *const u32).read() as usize;
+    let instance_type =
+      ((map - HEAP_OBJECT_TAG + MAP_INSTANCE_TYPE_OFFSET) as *const u16).read();
+    if instance_type & NOT_INTERNALIZED != 0 {
+      return None;
+    }
+    let hash =
+      ((object - HEAP_OBJECT_TAG + NAME_HASH_OFFSET) as *const u32).read();
+    // The layout checked against V8's own answer: a field that holds a
+    // hash (`Name::HashFieldType::kHash`) holds it past its two type bits.
+    debug_assert!(
+      hash & 3 != 2 || (hash >> 2) as i32 == string.get_identity_hash().get()
+    );
+    (hash & HASH_NOT_COMPUTED == 0).then_some(hash)
+  }
+}
+
+/// machopo: `value` as a small integer if it is one (a Smi: V8's tagged
+/// value with `kSmiTag`, 31 bits with pointer compression,
+/// `Internals::SmiValue`), with no call into V8: what most integer
+/// arguments are. `None` for a heap number, which V8's `Number::Value`
+/// reads. Debug builds check it against V8's own calls.
+#[inline(always)]
+pub fn as_smi(value: Local<'_, Value>) -> Option<i32> {
+  // SAFETY: as `unwrap_inline`'s: a handle's location holds its value's
+  // tagged address; a Smi's low bit is clear (`kSmiTag`, `kSmiTagSize`) and
+  // its value the 32 bits above it (`kSmiShiftSize` is 0 with pointer
+  // compression, where `kSmiValueSize` is 31).
+  let smi = unsafe {
+    let tagged = *(&*value as *const Value).cast::<usize>();
+    (tagged & HEAP_OBJECT_TAG == 0).then(|| (tagged as u32 as i32) >> SMI_SHIFT)
+  };
+  debug_assert_eq!(smi, {
+    let int32: Option<Local<'_, crate::Int32>> = value
+      .is_int32()
+      .then(|| unsafe { Local::cast_unchecked(value) });
+    // An int32 that is no Smi is a heap number.
+    int32.map(|int32| int32.value()).filter(|_| smi.is_some())
+  });
+  smi
 }
 
 /// A shallow copy of `object` (V8's `Object::Clone`): a new wrapper from a

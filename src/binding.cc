@@ -17,6 +17,7 @@
 #include "cppgc/persistent.h"
 #include "cppgc/platform.h"
 #include "libplatform/libplatform.h"
+#include "machopo_layout.h"  // machopo
 #include "support.h"
 #include "unicode/locid.h"
 #include "unicode/timezone.h"
@@ -31,6 +32,7 @@
 #include "v8-profiler.h"
 #include "v8.h"
 #include "v8-machopo.h"  // machopo: the embedder heap marking with V8
+#include "v8/src/api/api-arguments.h"  // machopo: a callback's frame
 #include "v8/src/execution/isolate-inl.h"
 #include "v8/src/execution/isolate.h"
 #include "v8/src/execution/microtask-queue.h"
@@ -38,6 +40,8 @@
 #include "v8/src/heap/base-page.h"
 #include "v8/src/heap/memory-chunk-inl.h"
 #include "v8/src/libplatform/default-platform.h"
+#include "v8/src/objects/instance-type.h"  // machopo: a string's types
+#include "v8/src/objects/string.h"         // machopo: a string's fields
 
 using namespace support;
 
@@ -54,6 +58,37 @@ constexpr size_t handle_scope_size = 4;
 #else
 constexpr size_t handle_scope_size = 3;
 #endif
+
+// machopo: what `machopo_layout.h` writes itself is V8's.
+namespace machopo_layout {
+namespace i = v8::internal;
+static_assert(v8__machopo__kArgcIndex ==
+              i::FunctionCallbackArguments::kArgcIndex);
+static_assert(v8__machopo__kIsolateIndex ==
+              i::FunctionCallbackArguments::kIsolateIndex);
+static_assert(v8__machopo__kReturnValueIndex ==
+              i::FunctionCallbackArguments::kReturnValueIndex);
+static_assert(v8__machopo__kReceiverIndex ==
+              i::FunctionCallbackArguments::kReceiverIndex);
+static_assert(v8__machopo__kFirstJSArgumentIndex ==
+              i::FunctionCallbackArguments::kFirstJSArgumentIndex);
+#ifdef V8_COMPRESS_POINTERS
+// A name is its map and its hash; a string, its length after them.
+static_assert(sizeof(i::Name) ==
+              v8__machopo__kNameHashOffset + sizeof(uint32_t));
+static_assert(sizeof(i::String) ==
+              v8__machopo__kStringLengthOffset + sizeof(uint32_t));
+static_assert(sizeof(i::String) == v8__machopo__kStringHeaderSize);
+static_assert(v8__machopo__kHashNotComputedMask ==
+              i::Name::kHashNotComputedMask);
+static_assert(v8__machopo__kIsNotInternalizedMask ==
+              i::kIsNotInternalizedMask);
+static_assert(v8__machopo__kStringRepresentationMask ==
+              i::kStringRepresentationMask);
+static_assert(v8__machopo__kSeqOneByteStringTag == i::kSeqOneByteStringTag);
+static_assert(v8__machopo__kThinStringTag == i::kThinStringTag);
+#endif
+}  // namespace machopo_layout
 
 static_assert(sizeof(two_pointers_t) ==
                   sizeof(std::shared_ptr<v8::BackingStore>),

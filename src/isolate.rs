@@ -1394,6 +1394,8 @@ impl Isolate {
 
   /// Retrieve embedder-specific data from the isolate.
   /// Returns NULL if SetData has never been called for the given `slot`.
+  // machopo: inlined, as V8's (a load: `get_data_internal`).
+  #[inline(always)]
   pub fn get_data(&self, slot: u32) -> *mut c_void {
     self.get_data_internal(Self::INTERNAL_DATA_SLOT_COUNT + slot)
   }
@@ -1414,7 +1416,23 @@ impl Isolate {
 
   #[inline(always)]
   pub(crate) fn get_data_internal(&self, slot: u32) -> *mut c_void {
-    unsafe { v8__Isolate__GetData(self.as_real_ptr(), slot) }
+    // machopo: V8's `Isolate::GetData`, which its header inlines: the slot
+    // `kIsolateEmbedderDataOffset` bytes into the isolate, read here instead of
+    // a C++ call (every callback's scope reads the annex through it).
+    // Debug builds check it against V8's.
+    debug_assert!(slot < 4, "V8's kNumIsolateDataSlots");
+    let data = unsafe {
+      *(self.as_real_ptr() as *const u8)
+        .add(
+          crate::binding::v8__machopo__kIsolateEmbedderDataOffset
+            + slot as usize * size_of::<usize>(),
+        )
+        .cast::<*mut c_void>()
+    };
+    debug_assert_eq!(data, unsafe {
+      v8__Isolate__GetData(self.as_real_ptr(), slot)
+    });
+    data
   }
 
   #[inline(always)]
