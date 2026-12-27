@@ -1,0 +1,204 @@
+# machopo: builds the prebuilt V8 machopo links (pointer compression on every
+# platform) and attaches it to the GitHub Release of the pushed `machopo-v*` tag,
+# under the file names build.rs looks up with RUSTY_V8_MIRROR. Separate from
+# upstream's ci.yml so rebasing onto a new upstream tag doesn't conflict.
+# Run it by hand (workflow_dispatch) to try a build without releasing: the
+# files are then kept as workflow artifacts instead.
+
+name: machopo-release
+
+on:
+  push:
+    tags: ["machopo-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: create release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      # Skipped when the release exists already (a re-run, or a run that was
+      # cancelled after this step); the uploads below replace its files.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          --verify-tag --title "$GITHUB_REF_NAME"
+          --notes "Prebuilt V8 for machopo, built from $GITHUB_SHA with v8_enable_pointer_compression."
+
+  build:
+    name: ${{ matrix.variant }} ${{ matrix.target }}
+    needs: release
+    # Also run by hand, when `release` is skipped.
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ${{ matrix.os }}
+    # GitHub-hosted runners stop a job at 6 hours; V8 takes a few on 4 cores.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows has no debug V8 (rusty_v8's build.rs always uses release).
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, variant: release }
+          - { os: macos-26, target: aarch64-apple-darwin, variant: release }
+          - { os: macos-26, target: aarch64-apple-darwin, variant: debug }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, variant: release }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, variant: debug }
+    env:
+      V8_FROM_SOURCE: 1
+      # build.rs's prebuilt_features_suffix() for v8_enable_pointer_compression.
+      FEATURES_SUFFIX: _ptrcomp
+      # V8 compiles through sccache (build.rs makes it gn's cc_wrapper when
+      # it is on the PATH), and its cache is kept between runs: a release
+      # that doesn't move the `v8` submodule recompiles little besides the
+      # glue. The cap is well over one build (macOS's release is about 70 MB
+      # compressed), keeps the five variants within GitHub's 10 GB, and
+      # drops the oldest objects first.
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_IDLE_TIMEOUT: 0
+
+    steps:
+      - name: Configure git
+        run: git config --global core.symlinks true
+
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      # `.gitmodules` has git leave it out; the commit is the submodule's.
+      - name: Download tools/win
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p tools/win
+          curl -fL "https://chromium.googlesource.com/chromium/src/tools/win/+archive/$(git rev-parse HEAD:tools/win).tar.gz" |
+            tar -xz -C tools/win
+
+      # Chromium asks for one by its number, which the runner may not have. The
+      # installer is Microsoft's; when Chromium moves to another, so does this.
+      - name: Install the Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SDK: 10.0.28000.0
+          INSTALLER: https://download.microsoft.com/download/1212c40d-4d67-46b9-a835-3dd8e9bbfcc4/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe
+          SHA256: 4BA2DC07EFB5E4804B37C3CF115BDEC0D11AA2AFD178004DCF8501CCAF74C6D3
+        run: |
+          if (-not (Select-String -Path build/vs_toolchain.py -SimpleMatch "SDK_VERSION = '$env:SDK'")) {
+            throw "Chromium's Windows SDK isn't $env:SDK any more"
+          }
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          if (-not (Test-Path "$kits\Include\$env:SDK\um\windows.h")) {
+            $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+            Invoke-WebRequest $env:INSTALLER -OutFile $setup
+            if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:SHA256) { throw "winsdksetup.exe isn't the one expected" }
+            $log = "$env:RUNNER_TEMP\winsdk.log"
+            $done = Start-Process $setup -Wait -PassThru -ArgumentList "/quiet /norestart /log $log /features OptionId.DesktopCPPx64"
+            if ($done.ExitCode) { Get-Content $log -Tail 60; throw "winsdksetup.exe failed ($($done.ExitCode))" }
+          }
+          Get-ChildItem "$kits\Include", "$kits\Lib" -Name
+
+      - name: Install rust
+        uses: dsherret/rust-toolchain-file@v1
+
+      # .gn sets use_sysroot = true; build.rs only fetches the sysroot for
+      # cross builds, so a native x86-64 build has to fetch it itself.
+      - name: Install sysroot
+        if: runner.os == 'Linux'
+        run: python3 build/linux/sysroot_scripts/install-sysroot.py --arch=amd64
+
+      # Keyed by what goes into V8's build; a run without an exact match
+      # starts from its variant's newest cache, and saves its own.
+      - name: Record the submodules
+        shell: bash
+        run: git submodule status --recursive > git_submodule_status.txt
+
+      - name: Restore the sccache cache
+        uses: actions/cache@v4
+        with:
+          path: .sccache
+          key: sccache-${{ matrix.target }}-${{ matrix.variant }}-${{ hashFiles('git_submodule_status.txt', 'build.rs', '.gn', 'BUILD.gn', 'src/**/*.cc', 'src/**/*.h') }}
+          restore-keys: sccache-${{ matrix.target }}-${{ matrix.variant }}-
+
+      # After the restore: the server reads the cache directory when it
+      # starts.
+      - name: Install and start sccache
+        shell: pwsh
+        run: |
+          $version = "v0.18.0"
+          $platform, $sha256 = @{
+            "x86_64-pc-windows-msvc"   = "x86_64-pc-windows-msvc",    "1a63c1be2beab3f04d27e4cc145443e092e02d3dd83a51030989829d7023091b"
+            "aarch64-apple-darwin"     = "aarch64-apple-darwin",      "308184519b646f5125289e8515b36f6ca65a13a041923994aebe702348674e8e"
+            "x86_64-unknown-linux-gnu" = "x86_64-unknown-linux-musl", "45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89"
+          }['${{ matrix.target }}']
+          $basename = "sccache-$version-$platform"
+          cd $env:RUNNER_TEMP
+          curl -fsSLO "https://github.com/mozilla/sccache/releases/download/$version/$basename.tar.gz"
+          if ((Get-FileHash "$basename.tar.gz" -Algorithm SHA256).Hash -ne $sha256) { throw "$basename.tar.gz: checksum mismatch" }
+          tar -xzf "$basename.tar.gz"
+          $dir = Join-Path (Get-Location) $basename
+          & (Join-Path $dir sccache) --start-server
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        shell: bash
+        run: >-
+          cargo build -v --locked --target ${{ matrix.target }}
+          ${{ matrix.variant == 'release' && '--release' || '' }}
+          --features v8_enable_pointer_compression
+
+      # Prints the hit rate, and lets go of the cache's files before
+      # actions/cache saves them.
+      - name: Stop sccache
+        run: sccache --stop-server
+
+      - name: Package
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            *windows*) lib=rusty_v8.lib;  prefix=rusty_v8;    ext=lib ;;
+            *)         lib=librusty_v8.a; prefix=librusty_v8; ext=a ;;
+          esac
+          name="${FEATURES_SUFFIX}_${{ matrix.variant }}_${{ matrix.target }}"
+          out="target/${{ matrix.target }}/${{ matrix.variant }}/gn_out"
+          mkdir -p dist
+          gzip -9c "$out/obj/$lib" > "dist/${prefix}${name}.${ext}.gz"
+          cp "$out/src_binding.rs" "dist/src_binding${name}.rs"
+          ls -l dist
+
+      - name: Upload to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Keep as workflow artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: v8-${{ matrix.variant }}-${{ matrix.target }}
+          path: dist/*
+
+  # machopo's crate commit of the release's commit, which machopo pins
+  # (machopo-crate.yml): once every prebuilt V8 is up.
+  crate:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/machopo-crate.yml
+    with:
+      source: ${{ github.sha }}
+      tag: ${{ github.ref_name }}

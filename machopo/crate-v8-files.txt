@@ -1,0 +1,13 @@
+# The V8 sources machopo's crate commits carry beside the fork's own files
+# (`make_crate.py`): machopo's `bindings` build script reads these, to check
+# the V8 behaviour its safety argument relies on. A file it starts reading
+# goes here too, in a new crate commit.
+v8/include/cppgc/allocation.h
+v8/include/v8-cppgc.h
+v8/include/v8-handle-base.h
+v8/include/v8-sandbox.h
+v8/include/v8-traced-handle.h
+v8/src/handles/traced-handles-inl.h
+v8/src/handles/traced-handles.cc
+v8/src/heap/cppgc-js/cpp-heap.cc
+v8/src/objects/cpp-heap-object-wrapper-inl.h

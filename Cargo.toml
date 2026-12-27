@@ -7,6 +7,9 @@ authors = ["the Deno authors"]
 license = "MIT"
 edition = "2024"
 repository = "https://github.com/denoland/rusty_v8"
+# machopo: so the build script can tell its dependents where the crate is
+# (`DEP_V8_ROOT`): machopo's `bindings` reads V8's sources there.
+links = "v8"
 exclude = [
   # To keep the package under the 10mb limit imposed by crates.io we exclude
   # a lot of files that are not needed for the build.
