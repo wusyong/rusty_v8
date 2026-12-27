@@ -362,6 +362,12 @@ const v8::Context* v8__Isolate__GetEnteredOrMicrotaskContext(
   return local_to_ptr(isolate->GetEnteredOrMicrotaskContext());
 }
 
+// machopo: the incumbent realm (HTML's), Blink's `IncumbentDOMWindow`: a
+// message's `source` and origin.
+const v8::Context* v8__Isolate__GetIncumbentContext(v8::Isolate* isolate) {
+  return local_to_ptr(isolate->GetIncumbentContext());
+}
+
 uint32_t v8__Isolate__GetNumberOfDataSlots(v8::Isolate* isolate) {
   return isolate->GetNumberOfDataSlots();
 }
@@ -426,6 +432,13 @@ void v8__Isolate__SetPromiseRejectCallback(v8::Isolate* isolate,
 void v8__Isolate__SetWasmAsyncResolvePromiseCallback(
     v8::Isolate* isolate, v8::WasmAsyncResolvePromiseCallback callback) {
   isolate->SetWasmAsyncResolvePromiseCallback(callback);
+}
+
+// machopo: whether an API wrapper is a native error (`Error.isError`); Blink
+// answers true for a DOMException's wrapper.
+void v8__Isolate__SetIsJSApiWrapperNativeErrorCallback(
+    v8::Isolate* isolate, v8::IsJSApiWrapperNativeErrorCallback callback) {
+  isolate->SetIsJSApiWrapperNativeErrorCallback(callback);
 }
 
 void v8__Isolate__SetCaptureStackTraceForUncaughtExceptions(
