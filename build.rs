@@ -1834,6 +1834,25 @@ fn print_link_flags() {
     println!("cargo:rustc-link-lib=dylib=dbghelp");
   }
 
+  // machopo: what the library needs on macOS and doesn't have in it, which
+  // GN would link but rustc isn't told of. Chromium builds its libc++ there
+  // over the system's libc++abi (`buildtools/third_party/libc++/BUILD.gn`);
+  // and code for SME2 (V8's `Uint8Array.prototype.toHex`) calls clang's own
+  // runtime, which rustc, with `-nodefaultlibs`, leaves out.
+  if target_os == "macos" {
+    println!("cargo:rustc-link-lib=dylib=c++abi");
+    // Where another system checks the code for macOS there is none, and
+    // nothing links.
+    let clang = Command::new("cc").arg("--print-resource-dir").output();
+    let resources = clang.map(|clang| clang.stdout).unwrap_or_default();
+    let runtime =
+      Path::new(String::from_utf8_lossy(&resources).trim()).join("lib/darwin");
+    if runtime.join("libclang_rt.osx.a").exists() {
+      println!("cargo:rustc-link-search=native={}", runtime.display());
+      println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
+    }
+  }
+
   if target_env == "msvc" {
     // On Windows, including libcpmt[d]/msvcprt[d] explicitly links the C++
     // standard library, which libc++ needs for exception_ptr internals.
