@@ -972,14 +972,16 @@ impl Drop for TracedMarker {
 pub struct RootHandle(Opaque);
 
 impl RootHandle {
-  /// Resets `slot` if it refers to what this does: whether it did.
+  /// Resets `slot` if it is the reference this is, V8's node of it the
+  /// same: whether it is.
   ///
   /// # Safety
   ///
   /// On the heap's thread, the slot's writer's; or in V8's parallel reset
   /// of this handle (`RootsHandler::try_reset_root`), on any of its
-  /// threads: the slot is then the one this refers to, whose node V8 lets
-  /// the thread free (each thread frees in the blocks it processes).
+  /// threads: a slot reset is then this handle's, whose node V8 lets the
+  /// thread free (each thread frees in the blocks it processes). Another
+  /// slot is only read, and may be reset meanwhile by its own's thread.
   pub unsafe fn reset_if_same<T>(&self, slot: &TracedSlot<T>) -> bool {
     // SAFETY: as the caller promises; `self` is V8's, alive for the call.
     unsafe { v8__machopo__TracedReference__ResetIfSame(slot.raw(), self) }

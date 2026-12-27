@@ -213,7 +213,9 @@ the prebuilt library: a change to one needs a release.
   `src/cppgc/slot.rs`): the C functions for the V8 fork's `v8-machopo.h` and
   their Rust, `v8::machopo`: `EmbedderMarking`, `wrap` and `unwrap` with the
   tags `0x4000..=0x4fff`, `TracedSlot::set_droppable` with a
-  `RootsHandler`, `TracedMarker`, `report_embedder_used_size`, `post_job`,
+  `RootsHandler` (it resets the reference with the node V8 passes, not one to
+  an equal object: which object to look in is said in V8's heap),
+  `TracedMarker`, `report_embedder_used_size`, `post_job`,
   `clone_object`, `function_template_with_cache` (`[CachedAccessor]`). Thin:
   machopo's `bindings` builds the heap's rules on them. Only with pointer
   compression.

@@ -1,5 +1,6 @@
 // Copyright 2019-2021 the Deno authors. All rights reserved. MIT license.
 #include <algorithm>
+#include <atomic>  // machopo
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -6185,12 +6186,23 @@ void v8__machopo__RootsHandler__DELETE(v8::Isolate* isolate,
   delete handler;
 }
 
-// Resets `slot` if it refers to what `handle` does: the reference V8 asks
-// to reset, of the object `ResetRoot` found.
+// Resets `slot` if it is the reference V8 asks to reset, its node (what a
+// reference is, a pointer) the one V8 passes. Not one to an equal object: V8's
+// heap says which object of ours to look in, and written over (V8's sandbox)
+// it may say another's, whose node another thread frees meanwhile. The nodes
+// are outside of it.
 bool v8__machopo__TracedReference__ResetIfSame(
     v8::TracedReference<v8::Object>* slot,
     const v8::TracedReference<v8::Value>* handle) {
-  if (*slot != *handle) return false;
+  using Node = std::atomic<const void*>;
+  static_assert(sizeof(*slot) == sizeof(Node) &&
+                sizeof(*handle) == sizeof(Node));
+  const void* node =
+      reinterpret_cast<const Node*>(handle)->load(std::memory_order_relaxed);
+  if (reinterpret_cast<const Node*>(slot)->load(std::memory_order_relaxed) !=
+      node) {
+    return false;
+  }
   slot->Reset();
   return true;
 }
