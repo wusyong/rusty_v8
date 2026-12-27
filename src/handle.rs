@@ -188,6 +188,35 @@ impl<'s, T> Local<'s, T> {
     unsafe { O::extend_lifetime_unchecked_from(self) }
   }
 
+  /// machopo: `Local::new` with no scope made: a local handle of
+  /// `handle`'s value (a `Global`'s), one of the callback's own handle
+  /// scope (`Local::New`).
+  ///
+  /// # Safety
+  ///
+  /// In a callback of V8's on `isolate`'s thread; the handle isn't used
+  /// after the callback returns (`'s` is the caller's to bound by it).
+  ///
+  /// # Panics
+  ///
+  /// If `handle` isn't `isolate`'s, as `Local::new`.
+  #[inline(always)]
+  pub unsafe fn new_in_callback(
+    isolate: &Isolate,
+    handle: impl Handle<Data = T>,
+  ) -> Self {
+    let HandleInfo { data, host } = handle.get_handle_info();
+    host.assert_match_isolate(isolate);
+    // SAFETY: the isolate, on its thread, and a value of it (checked);
+    // V8 makes the handle in its open handle scope, per the caller.
+    unsafe {
+      Self::from_raw_unchecked(v8__Local__New(
+        isolate.as_real_ptr(),
+        data.cast().as_ptr(),
+      ) as *const T)
+    }
+  }
+
   /// machopo: `new_in_callback` of a `Global` known to be `isolate`'s and
   /// alive, with neither checked (`Global`'s liveness, its isolate): what
   /// the isolate's own state holds, read in a callback of the isolate's.
@@ -1551,3 +1580,20 @@ impl<T> Drop for Eternal<T> {
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct SealedLocal<T>(pub(crate) NonNull<T>);
+
+impl<T> SealedLocal<T> {
+  /// machopo: the handle with no scope of rusty_v8's to unseal it by
+  /// (`HandleScope::unseal`): for a raw interceptor callback
+  /// (`getter_raw`), given its name and value sealed, that makes no scope.
+  ///
+  /// # Safety
+  ///
+  /// The handle is one V8 passed a callback (rooted in a handle scope of
+  /// V8's that outlives the callback), and isn't used after the callback
+  /// returns: `'s` is the caller's to bound by it (its info's lifetime).
+  #[inline(always)]
+  pub unsafe fn unseal_in_callback<'s>(self) -> Local<'s, T> {
+    // SAFETY: a handle's location, per the caller.
+    unsafe { Local::from_non_null(self.0) }
+  }
+}

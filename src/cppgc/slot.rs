@@ -164,6 +164,24 @@ impl<T> TracedSlot<T> {
     }
   }
 
+  /// machopo: as `get`, with no scope of rusty_v8's: the handle is left in
+  /// V8's current handle scope, for a callback that makes none
+  /// (`FunctionCallbackInfo::isolate`). `None` if the slot is empty.
+  ///
+  /// # Safety
+  ///
+  /// As `get`; and V8 has a handle scope open (a callback's own, which it
+  /// opens around it), which the handle isn't used after: `'s` is the
+  /// caller's to bound by it (the callback's info's lifetime).
+  pub unsafe fn get_in_callback<'s>(
+    &self,
+    isolate: &crate::Isolate,
+  ) -> Option<crate::Local<'s, T>> {
+    // SAFETY: on the slot's heap's thread with a handle scope open, per
+    // the caller.
+    unsafe { crate::Local::from_raw(self.get_in_current_scope(isolate)) }
+  }
+
   /// Whether the slot is empty, read atomically: the C++ object is a single
   /// pointer (`location_`), null when empty, as `IsEmptyThreadSafe` reads it.
   fn is_empty(&self) -> bool {
@@ -194,6 +212,22 @@ impl<T> TracedSlot<T> {
     // caller; `value` is a handle of `isolate`.
     unsafe {
       v8__TracedReference__Reset(self.raw(), isolate.as_real_ptr(), value)
+    }
+  }
+
+  /// machopo: whether the slot refers to the object `value` does (the
+  /// same one, as `Local`'s `==` of two objects' handles), read in place
+  /// with no local handle made of the slot's.
+  ///
+  /// # Safety
+  ///
+  /// As `get`: on the heap's thread.
+  #[inline(always)]
+  pub unsafe fn refers_to<S>(&self, value: Local<'_, S>) -> bool {
+    // SAFETY: on the heap's thread, per the caller; a handle's location
+    // holds its value's tagged address, as the slot's node does.
+    unsafe {
+      self.object_address() == Some(*(&*value as *const S).cast::<usize>())
     }
   }
 
