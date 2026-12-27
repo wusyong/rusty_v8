@@ -15,6 +15,10 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+// machopo: a traced reference sound under concurrent marking; see the module.
+mod slot;
+pub use slot::TracedSlot;
+
 unsafe extern "C" {
   fn cppgc__initialize_process(platform: *mut Platform);
   fn cppgc__shutdown_process();
